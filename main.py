@@ -1,22 +1,71 @@
 import io
 import os
 import threading
+import uuid
 from datetime import datetime
 
 import requests
 from kivy.app import App
 from kivy.clock import mainthread
 from kivy.core.window import Window
+from kivy.graphics import Color, Ellipse, Line, RoundedRectangle
+from kivy.metrics import dp, sp
+from kivy.uix.behaviors import ButtonBehavior
 from kivy.uix.boxlayout import BoxLayout
-from kivy.uix.button import Button
 from kivy.uix.filechooser import FileChooserIconView
+from kivy.uix.floatlayout import FloatLayout
+from kivy.uix.image import Image as KivyImage
 from kivy.uix.label import Label
 from kivy.uix.popup import Popup
+from kivy.uix.scrollview import ScrollView
+from kivy.uix.widget import Widget
 from kivy.utils import platform
-from PIL import Image, ImageOps
+from PIL import Image as PILImage
+from PIL import ImageOps
 
-# Замени на реальный адрес своего сервера!
+# Вставь сюда свой рабочий адрес Amvera:
 BACKEND_URL = "https://photo2dock-dima86.mia0.amvera.dev"
+
+REQ_PICK_IMAGES = 1001
+REQ_CAPTURE_CAMERA = 1002
+
+MIME_MAP = {
+    "pdf": "application/pdf",
+    "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    "xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+}
+
+FORMAT_META = {
+    "pdf": {
+        "title": "PDF",
+        "subtitle": "Офлайн",
+        "button": "Создать PDF",
+        "accent": (0.14, 0.72, 0.50, 1),
+    },
+    "docx": {
+        "title": "Word",
+        "subtitle": ".docx",
+        "button": "Создать Word (.docx)",
+        "accent": (0.28, 0.54, 0.98, 1),
+    },
+    "xlsx": {
+        "title": "Excel",
+        "subtitle": ".xlsx",
+        "button": "Создать Excel (.xlsx)",
+        "accent": (0.18, 0.68, 0.40, 1),
+    },
+}
+
+# Цвета темы
+BG_DARK = (0.055, 0.070, 0.098, 1)
+CARD_BG = (0.098, 0.122, 0.165, 1)
+CARD_INNER = (0.133, 0.165, 0.220, 1)
+BORDER_SUBTLE = (0.19, 0.23, 0.30, 1)
+TEXT_PRIMARY = (0.95, 0.96, 0.98, 1)
+TEXT_MUTED = (0.58, 0.64, 0.74, 1)
+BTN_PRIMARY = (0.24, 0.51, 0.96, 1)
+BTN_PRIMARY_DIM = (0.18, 0.22, 0.30, 1)
+DANGER = (0.90, 0.28, 0.30, 1)
 
 IMAGE_FILTERS = [
     "*.jpg", "*.JPG",
@@ -25,19 +74,20 @@ IMAGE_FILTERS = [
     "*.webp", "*.WEBP",
 ]
 
-Window.clearcolor = (0.07, 0.08, 0.1, 1)
+Window.clearcolor = BG_DARK
 
 
-def load_rgb_image(path: str, max_side: int) -> Image.Image:
-    """Открывает изображение с учётом EXIF-поворота, белого фона вместо прозрачности и ресайза."""
-    with Image.open(path) as raw:
+# ---------- Работа с изображениями ----------
+
+def load_rgb_image(path: str, max_side: int) -> PILImage.Image:
+    with PILImage.open(path) as raw:
         img = ImageOps.exif_transpose(raw)
         has_alpha = img.mode in ("RGBA", "LA") or (
             img.mode == "P" and "transparency" in img.info
         )
         if has_alpha:
             rgba = img.convert("RGBA")
-            bg = Image.new("RGB", rgba.size, (255, 255, 255))
+            bg = PILImage.new("RGB", rgba.size, (255, 255, 255))
             bg.paste(rgba, mask=rgba.split()[-1])
             img = bg
         else:
@@ -46,33 +96,66 @@ def load_rgb_image(path: str, max_side: int) -> Image.Image:
         return img.copy()
 
 
-def compress_image(path: str, max_side: int = 1400) -> bytes:
+def compress_image(path: str, max_side: int = 1400, quality: int = 82) -> bytes:
     img = load_rgb_image(path, max_side)
     try:
         buf = io.BytesIO()
-        img.save(buf, format="JPEG", quality=82, optimize=True)
+        img.save(buf, format="JPEG", quality=quality, optimize=True)
         return buf.getvalue()
     finally:
         img.close()
 
 
-def get_initial_picker_dir() -> str:
+def create_thumbnail(src_path: str, thumb_dir: str) -> str:
+    os.makedirs(thumb_dir, exist_ok=True)
+    out_path = os.path.join(thumb_dir, f"thumb_{uuid.uuid4().hex[:10]}.jpg")
+    data = compress_image(src_path, max_side=360, quality=76)
+    with open(out_path, "wb") as f:
+        f.write(data)
+    return out_path
+
+
+# ---------- Сохранение и Android Intent ----------
+
+def save_output(data: bytes, filename: str, fmt: str, fallback_dir: str):
+    """Возвращает (отображаемый_путь, android_content_uri_или_None)."""
+    mime = MIME_MAP.get(fmt, "application/octet-stream")
+
     if platform == "android":
-        for candidate in (
-            "/storage/emulated/0/DCIM/Camera",
-            "/storage/emulated/0/DCIM",
-            "/storage/emulated/0/Pictures",
-            "/storage/emulated/0",
-        ):
-            if os.path.isdir(candidate):
-                return candidate
-    home = os.path.expanduser("~")
-    return home if os.path.isdir(home) else os.getcwd()
+        try:
+            from android import api_version
+            from jnius import autoclass, cast
 
+            if api_version >= 29:
+                PythonActivity = autoclass("org.kivy.android.PythonActivity")
+                ContentValues = autoclass("android.content.ContentValues")
+                MediaStoreDownloads = autoclass("android.provider.MediaStore$Downloads")
+                JavaString = autoclass("java.lang.String")
 
-def get_output_candidates(fallback_dir: str) -> list[str]:
+                activity = cast("android.app.Activity", PythonActivity.mActivity)
+                resolver = activity.getContentResolver()
+
+                values = ContentValues()
+                values.put(JavaString("_display_name"), JavaString(filename))
+                values.put(JavaString("mime_type"), JavaString(mime))
+                values.put(JavaString("relative_path"), JavaString("Download/Photo2Doc"))
+
+                uri = resolver.insert(MediaStoreDownloads.EXTERNAL_CONTENT_URI, values)
+                if uri is not None:
+                    out_stream = resolver.openOutputStream(uri)
+                    if out_stream is not None:
+                        try:
+                            out_stream.write(data)
+                            out_stream.flush()
+                        finally:
+                            out_stream.close()
+                        return f"Загрузки/Photo2Doc/{filename}", uri
+        except Exception:
+            pass
+
     candidates = []
     if platform == "android":
+        candidates.append("/storage/emulated/0/Download/Photo2Doc")
         candidates.append("/storage/emulated/0/Download")
     else:
         desktop_dl = os.path.join(os.path.expanduser("~"), "Downloads")
@@ -82,23 +165,14 @@ def get_output_candidates(fallback_dir: str) -> list[str]:
         candidates.append(fallback_dir)
     candidates.append(os.getcwd())
 
-    # Убираем дубликаты с сохранением порядка
-    unique = []
-    for path in candidates:
-        if path not in unique:
-            unique.append(path)
-    return unique
-
-
-def save_output(filename: str, write_fn, fallback_dir: str) -> str:
-    """Пробует сохранить файл в папку Загрузки, при ошибке прав — в запасную папку."""
     last_err = None
-    for directory in get_output_candidates(fallback_dir):
+    for directory in candidates:
         out_path = os.path.join(directory, filename)
         try:
             os.makedirs(directory, exist_ok=True)
-            write_fn(out_path)
-            return out_path
+            with open(out_path, "wb") as f:
+                f.write(data)
+            return out_path, None
         except (PermissionError, OSError) as e:
             last_err = e
             if os.path.exists(out_path):
@@ -106,169 +180,902 @@ def save_output(filename: str, write_fn, fallback_dir: str) -> str:
                     os.remove(out_path)
                 except OSError:
                     pass
-    raise last_err or OSError("Не удалось сохранить файл ни в одну папку")
+    raise last_err or OSError("Не удалось сохранить файл")
 
 
-def make_button(text: str, bg_color, size_hint_y=1.0) -> Button:
-    btn = Button(
-        text=text,
-        size_hint_y=size_hint_y,
-        background_color=bg_color,
-        halign="center",
-        valign="middle",
+def copy_uri_to_file(uri, cache_dir: str) -> str:
+    from jnius import autoclass, cast
+
+    os.makedirs(cache_dir, exist_ok=True)
+    PythonActivity = autoclass("org.kivy.android.PythonActivity")
+    activity = cast("android.app.Activity", PythonActivity.mActivity)
+    resolver = activity.getContentResolver()
+    in_stream = resolver.openInputStream(uri)
+    if in_stream is None:
+        raise IOError("Не удалось прочитать выбранное фото")
+
+    out_path = os.path.join(
+        cache_dir, f"img_{datetime.now():%Y%m%d_%H%M%S}_{uuid.uuid4().hex[:6]}.jpg"
     )
-    btn.bind(size=btn.setter("text_size"))
-    return btn
+    buf = bytearray(65536)
+    try:
+        with open(out_path, "wb") as f:
+            while True:
+                read_len = in_stream.read(buf)
+                if read_len <= 0:
+                    break
+                f.write(buf[:read_len])
+    finally:
+        in_stream.close()
+    return out_path
 
 
-class Photo2DocApp(App):
-    def build(self):
-        self.selected_files: list[str] = []
-        self.action_buttons: list[Button] = []
+# ---------- UI-компоненты ----------
 
-        root = BoxLayout(orientation="vertical", padding=16, spacing=12)
+class RoundedBox(BoxLayout):
+    def __init__(
+        self,
+        bg_color=CARD_BG,
+        border_color=BORDER_SUBTLE,
+        border_width=1.0,
+        radius=16,
+        **kwargs,
+    ):
+        super().__init__(**kwargs)
+        self._bg_color = bg_color
+        self._border_color = border_color
+        self._border_width = border_width
+        self._radius = radius
 
-        self.status = Label(
-            text="Выбери фото (чек, накладная, документ)",
-            size_hint_y=0.25,
+        with self.canvas.before:
+            self._c_bg = Color(*bg_color)
+            self._rect = RoundedRectangle(radius=[dp(radius)])
+            self._c_border = Color(*border_color)
+            self._border = Line(width=dp(border_width))
+
+        self.bind(pos=self._update_canvas, size=self._update_canvas)
+
+    def _update_canvas(self, *_):
+        self._rect.pos = self.pos
+        self._rect.size = self.size
+        bw = dp(self._border_width)
+        self._border.rounded_rectangle = (
+            self.x + bw / 2,
+            self.y + bw / 2,
+            max(0, self.width - bw),
+            max(0, self.height - bw),
+            dp(self._radius),
+        )
+
+    def set_style(self, bg_color=None, border_color=None, border_width=None):
+        if bg_color is not None:
+            self._bg_color = bg_color
+            self._c_bg.rgba = bg_color
+        if border_color is not None:
+            self._border_color = border_color
+            self._c_border.rgba = border_color
+        if border_width is not None:
+            self._border_width = border_width
+            self._border.width = dp(border_width)
+        self._update_canvas()
+
+
+class ActionButton(ButtonBehavior, RoundedBox):
+    def __init__(
+        self,
+        text="",
+        bg_color=BTN_PRIMARY,
+        border_color=(0, 0, 0, 0),
+        text_color=TEXT_PRIMARY,
+        font_size=15,
+        bold=True,
+        radius=14,
+        **kwargs,
+    ):
+        super().__init__(
+            bg_color=bg_color,
+            border_color=border_color,
+            border_width=1.0,
+            radius=radius,
+            padding=[dp(12), dp(8), dp(12), dp(8)],
+            **kwargs,
+        )
+        self._base_bg = bg_color
+        self._base_text_color = text_color
+        self.label = Label(
+            text=text,
+            font_size=sp(font_size),
+            bold=bold,
+            color=text_color,
             halign="center",
             valign="middle",
         )
-        self.status.bind(size=self.status.setter("text_size"))
-        root.add_widget(self.status)
+        self.label.bind(size=self.label.setter("text_size"))
+        self.add_widget(self.label)
+        self.bind(disabled=self._refresh_visual, state=self._refresh_visual)
 
-        btn_pick = make_button(
-            "Выбрать фото из галереи",
-            bg_color=(0.2, 0.55, 0.95, 1),
-            size_hint_y=0.18,
-        )
-        btn_pick.bind(on_press=self.open_picker)
-        root.add_widget(btn_pick)
+    def set_base_color(self, color):
+        self._base_bg = color
+        self._refresh_visual()
 
-        fmt_row = BoxLayout(orientation="horizontal", spacing=10, size_hint_y=0.22)
+    def set_text(self, text: str):
+        self.label.text = text
 
-        btn_pdf = make_button("PDF\n(офлайн)", (0.18, 0.65, 0.45, 1))
-        btn_pdf.bind(on_press=lambda *_: self.make_pdf())
-
-        btn_docx = make_button("Word\n(.docx)", (0.22, 0.42, 0.85, 1))
-        btn_docx.bind(on_press=lambda *_: self.send_to_server("docx"))
-
-        btn_xlsx = make_button("Excel\n(.xlsx)", (0.15, 0.58, 0.32, 1))
-        btn_xlsx.bind(on_press=lambda *_: self.send_to_server("xlsx"))
-
-        fmt_row.add_widget(btn_pdf)
-        fmt_row.add_widget(btn_docx)
-        fmt_row.add_widget(btn_xlsx)
-        root.add_widget(fmt_row)
-
-        self.action_buttons = [btn_pick, btn_pdf, btn_docx, btn_xlsx]
-        return root
-
-    @mainthread
-    def set_status(self, text: str):
-        self.status.text = text
-
-    @mainthread
-    def set_busy(self, busy: bool):
-        for btn in self.action_buttons:
-            btn.disabled = busy
-
-    def open_picker(self, _):
-        if platform == "android":
-            self._ensure_android_permissions_then_pick()
+    def _refresh_visual(self, *_):
+        if self.disabled:
+            self.set_style(bg_color=BTN_PRIMARY_DIM)
+            self.label.color = TEXT_MUTED
+        elif self.state == "down":
+            r, g, b, a = self._base_bg
+            self.set_style(bg_color=(r * 0.80, g * 0.80, b * 0.80, a))
+            self.label.color = self._base_text_color
         else:
-            self.show_picker_popup()
+            self.set_style(bg_color=self._base_bg)
+            self.label.color = self._base_text_color
 
-    def _ensure_android_permissions_then_pick(self):
-        try:
-            from android import api_version
-            from android.permissions import (
-                Permission,
-                check_permission,
-                request_permissions,
+
+class CheckBadge(Widget):
+    """Векторная галочка в круге — отображается одинаково на всех шрифтах."""
+
+    def __init__(self, accent, active=False, **kwargs):
+        super().__init__(size_hint=(None, None), size=(dp(22), dp(22)), **kwargs)
+        self._accent = accent
+        self._active = active
+        with self.canvas:
+            self._c_circle = Color(0, 0, 0, 0)
+            self._fill = Ellipse()
+            self._c_ring = Color(*BORDER_SUBTLE)
+            self._ring = Line(width=dp(1.6))
+            self._c_mark = Color(1, 1, 1, 0)
+            self._mark = Line(width=dp(2.0), cap="round", joint="round")
+        self.bind(pos=self._redraw, size=self._redraw)
+        self.set_active(active)
+
+    def set_active(self, active: bool):
+        self._active = active
+        if active:
+            self._c_circle.rgba = self._accent
+            self._c_ring.rgba = self._accent
+            self._c_mark.rgba = (1, 1, 1, 1)
+        else:
+            self._c_circle.rgba = (0, 0, 0, 0)
+            self._c_ring.rgba = (0.38, 0.44, 0.54, 1)
+            self._c_mark.rgba = (0, 0, 0, 0)
+        self._redraw()
+
+    def _redraw(self, *_):
+        x, y = self.pos
+        w, h = self.size
+        self._fill.pos = (x, y)
+        self._fill.size = (w, h)
+        self._ring.circle = (x + w / 2, y + h / 2, min(w, h) / 2 - dp(1))
+        self._mark.points = [
+            x + w * 0.27, y + h * 0.50,
+            x + w * 0.44, y + h * 0.32,
+            x + w * 0.74, y + h * 0.68,
+        ]
+
+
+class DeleteBadge(ButtonBehavior, Widget):
+    """Круглая кнопка удаления миниатюры с векторным крестиком."""
+
+    def __init__(self, **kwargs):
+        super().__init__(size_hint=(None, None), size=(dp(26), dp(26)), **kwargs)
+        with self.canvas:
+            Color(*DANGER)
+            self._bg = Ellipse()
+            Color(1, 1, 1, 1)
+            self._l1 = Line(width=dp(1.8), cap="round")
+            self._l2 = Line(width=dp(1.8), cap="round")
+        self.bind(pos=self._redraw, size=self._redraw)
+
+    def _redraw(self, *_):
+        x, y = self.pos
+        w, h = self.size
+        self._bg.pos = (x, y)
+        self._bg.size = (w, h)
+        m = dp(8)
+        self._l1.points = [x + m, y + m, x + w - m, y + h - m]
+        self._l2.points = [x + m, y + h - m, x + w - m, y + m]
+
+
+class FormatCard(ButtonBehavior, RoundedBox):
+    def __init__(self, fmt_key: str, on_select, **kwargs):
+        meta = FORMAT_META[fmt_key]
+        super().__init__(
+            orientation="vertical",
+            bg_color=CARD_INNER,
+            border_color=BORDER_SUBTLE,
+            border_width=1.2,
+            radius=14,
+            padding=[dp(10), dp(10), dp(10), dp(10)],
+            spacing=dp(4),
+            **kwargs,
+        )
+        self.fmt_key = fmt_key
+        self._accent = meta["accent"]
+        self._on_select = on_select
+
+        top = BoxLayout(orientation="horizontal", size_hint_y=None, height=dp(24))
+        top.add_widget(Widget())
+        self.badge = CheckBadge(accent=self._accent, active=False)
+        top.add_widget(self.badge)
+        self.add_widget(top)
+
+        self.title_lbl = Label(
+            text=meta["title"],
+            font_size=sp(16),
+            bold=True,
+            color=TEXT_PRIMARY,
+            halign="center",
+            valign="middle",
+        )
+        self.title_lbl.bind(size=self.title_lbl.setter("text_size"))
+        self.add_widget(self.title_lbl)
+
+        self.sub_lbl = Label(
+            text=meta["subtitle"],
+            font_size=sp(11),
+            color=TEXT_MUTED,
+            halign="center",
+            valign="top",
+            size_hint_y=None,
+            height=dp(18),
+        )
+        self.sub_lbl.bind(size=self.sub_lbl.setter("text_size"))
+        self.add_widget(self.sub_lbl)
+
+        self.bind(on_release=lambda *_: self._on_select(self.fmt_key))
+
+    def set_active(self, active: bool):
+        r, g, b, _ = self._accent
+        self.badge.set_active(active)
+        if active:
+            self.set_style(
+                bg_color=(r * 0.24 + 0.08, g * 0.24 + 0.08, b * 0.24 + 0.10, 1),
+                border_color=self._accent,
+                border_width=2.2,
             )
+            self.title_lbl.color = (1, 1, 1, 1)
+            self.sub_lbl.color = (0.85, 0.90, 0.96, 1)
+        else:
+            self.set_style(
+                bg_color=CARD_INNER,
+                border_color=BORDER_SUBTLE,
+                border_width=1.0,
+            )
+            self.title_lbl.color = TEXT_PRIMARY
+            self.sub_lbl.color = TEXT_MUTED
 
-            perms = []
-            if api_version >= 33 and hasattr(Permission, "READ_MEDIA_IMAGES"):
-                perms.append(Permission.READ_MEDIA_IMAGES)
-            else:
-                perms.append(Permission.READ_EXTERNAL_STORAGE)
-                if api_version <= 29:
-                    perms.append(Permission.WRITE_EXTERNAL_STORAGE)
 
-            missing = [p for p in perms if not check_permission(p)]
-            if not missing:
-                self.show_picker_popup()
+class ThumbCard(FloatLayout):
+    def __init__(self, index: int, thumb_path: str, on_remove, **kwargs):
+        super().__init__(size_hint=(None, None), size=(dp(112), dp(148)), **kwargs)
+        frame = RoundedBox(
+            bg_color=CARD_INNER,
+            border_color=BORDER_SUBTLE,
+            border_width=1.0,
+            radius=12,
+            padding=dp(6),
+            size_hint=(1, 1),
+            pos_hint={"x": 0, "y": 0},
+        )
+        img = KivyImage(
+            source=thumb_path,
+            allow_stretch=True,
+            keep_ratio=True,
+        )
+        frame.add_widget(img)
+        self.add_widget(frame)
+
+        num_bg = RoundedBox(
+            bg_color=(0.05, 0.07, 0.10, 0.85),
+            border_color=(0, 0, 0, 0),
+            radius=8,
+            size_hint=(None, None),
+            size=(dp(28), dp(22)),
+            pos_hint={"x": 0.06, "top": 0.95},
+        )
+        num_lbl = Label(text=str(index), font_size=sp(11), bold=True, color=TEXT_PRIMARY)
+        num_bg.add_widget(num_lbl)
+        self.add_widget(num_bg)
+
+        del_btn = DeleteBadge(pos_hint={"right": 0.96, "top": 0.96})
+        del_btn.bind(on_release=lambda *_: on_remove(index - 1))
+        self.add_widget(del_btn)
+
+
+# ---------- Основное приложение ----------
+
+class Photo2DocApp(App):
+    def build(self):
+        self.title = "Photo2Doc"
+        self.items: list[dict] = []  # [{"path": str, "thumb": str}]
+        self.selected_format = "pdf"
+        self.is_busy = False
+        self.last_saved_uri = None
+        self.last_saved_fmt = None
+        self._pending_camera_uri = None
+        self._activity_bound = False
+
+        self.cache_dir = os.path.join(self.user_data_dir, "cache")
+        self.thumb_dir = os.path.join(self.user_data_dir, "thumbs")
+
+        if platform == "android":
+            self._bind_android_activity()
+
+        scroll = ScrollView(do_scroll_x=False, bar_width=dp(3))
+        root = BoxLayout(
+            orientation="vertical",
+            padding=[dp(16), dp(20), dp(16), dp(24)],
+            spacing=dp(14),
+            size_hint_y=None,
+        )
+        root.bind(minimum_height=root.setter("height"))
+        scroll.add_widget(root)
+
+        # 1. Заголовок
+        header = BoxLayout(
+            orientation="vertical", size_hint_y=None, height=dp(58), spacing=dp(2)
+        )
+        title_lbl = Label(
+            text="Photo2Doc",
+            font_size=sp(24),
+            bold=True,
+            color=TEXT_PRIMARY,
+            halign="left",
+            valign="middle",
+            size_hint_y=None,
+            height=dp(32),
+        )
+        title_lbl.bind(size=title_lbl.setter("text_size"))
+        subtitle_lbl = Label(
+            text="Сфотографируй или выбери документы, затем формат",
+            font_size=sp(13),
+            color=TEXT_MUTED,
+            halign="left",
+            valign="middle",
+            size_hint_y=None,
+            height=dp(22),
+        )
+        subtitle_lbl.bind(size=subtitle_lbl.setter("text_size"))
+        header.add_widget(title_lbl)
+        header.add_widget(subtitle_lbl)
+        root.add_widget(header)
+
+        # 2. Карточка фото
+        photos_card = RoundedBox(
+            orientation="vertical",
+            padding=dp(14),
+            spacing=dp(12),
+            size_hint_y=None,
+        )
+        photos_card.bind(minimum_height=photos_card.setter("height"))
+
+        photos_header = BoxLayout(
+            orientation="horizontal", size_hint_y=None, height=dp(28), spacing=dp(8)
+        )
+        self.photos_title = Label(
+            text="1. Фотографии (0)",
+            font_size=sp(15),
+            bold=True,
+            color=TEXT_PRIMARY,
+            halign="left",
+            valign="middle",
+        )
+        self.photos_title.bind(size=self.photos_title.setter("text_size"))
+        photos_header.add_widget(self.photos_title)
+
+        self.btn_clear = ActionButton(
+            text="Очистить",
+            bg_color=CARD_INNER,
+            border_color=BORDER_SUBTLE,
+            text_color=TEXT_MUTED,
+            font_size=12,
+            bold=False,
+            radius=10,
+            size_hint=(None, None),
+            size=(dp(88), dp(28)),
+        )
+        self.btn_clear.bind(on_release=lambda *_: self.clear_photos())
+        photos_header.add_widget(self.btn_clear)
+        photos_card.add_widget(photos_header)
+
+        # Зона превью
+        self.preview_container = BoxLayout(
+            orientation="vertical", size_hint_y=None, height=dp(156)
+        )
+        self.empty_box = RoundedBox(
+            bg_color=(0.075, 0.094, 0.130, 1),
+            border_color=(0.24, 0.29, 0.38, 1),
+            border_width=1.2,
+            radius=12,
+            padding=dp(16),
+        )
+        empty_lbl = Label(
+            text="Здесь появятся превью твоих фото.\nНажми «Камера» или «Галерея» ниже.",
+            font_size=sp(13),
+            color=TEXT_MUTED,
+            halign="center",
+            valign="middle",
+        )
+        empty_lbl.bind(size=empty_lbl.setter("text_size"))
+        self.empty_box.add_widget(empty_lbl)
+
+        self.thumb_scroll = ScrollView(
+            do_scroll_y=False, do_scroll_x=True, bar_width=dp(2)
+        )
+        self.thumb_strip = BoxLayout(
+            orientation="horizontal",
+            spacing=dp(10),
+            padding=[dp(2), dp(2), dp(2), dp(2)],
+            size_hint=(None, 1),
+        )
+        self.thumb_strip.bind(minimum_width=self.thumb_strip.setter("width"))
+        self.thumb_scroll.add_widget(self.thumb_strip)
+
+        self.preview_container.add_widget(self.empty_box)
+        photos_card.add_widget(self.preview_container)
+
+        # Кнопки Камера / Галерея
+        src_row = BoxLayout(
+            orientation="horizontal", spacing=dp(10), size_hint_y=None, height=dp(50)
+        )
+        self.btn_camera = ActionButton(
+            text="Камера",
+            bg_color=(0.20, 0.48, 0.90, 1),
+            font_size=15,
+            radius=12,
+        )
+        self.btn_camera.bind(on_release=lambda *_: self.open_camera())
+
+        self.btn_gallery = ActionButton(
+            text="Галерея",
+            bg_color=CARD_INNER,
+            border_color=(0.30, 0.38, 0.50, 1),
+            font_size=15,
+            radius=12,
+        )
+        self.btn_gallery.bind(on_release=lambda *_: self.open_gallery())
+
+        src_row.add_widget(self.btn_camera)
+        src_row.add_widget(self.btn_gallery)
+        photos_card.add_widget(src_row)
+        root.add_widget(photos_card)
+
+        # 3. Карточка выбора формата
+        fmt_card = RoundedBox(
+            orientation="vertical",
+            padding=dp(14),
+            spacing=dp(12),
+            size_hint_y=None,
+        )
+        fmt_card.bind(minimum_height=fmt_card.setter("height"))
+
+        fmt_title = Label(
+            text="2. Выбери формат результата",
+            font_size=sp(15),
+            bold=True,
+            color=TEXT_PRIMARY,
+            halign="left",
+            valign="middle",
+            size_hint_y=None,
+            height=dp(24),
+        )
+        fmt_title.bind(size=fmt_title.setter("text_size"))
+        fmt_card.add_widget(fmt_title)
+
+        fmt_row = BoxLayout(
+            orientation="horizontal", spacing=dp(10), size_hint_y=None, height=dp(104)
+        )
+        self.format_cards: dict[str, FormatCard] = {}
+        for key in ("pdf", "docx", "xlsx"):
+            card = FormatCard(key, on_select=self.select_format)
+            self.format_cards[key] = card
+            fmt_row.add_widget(card)
+        fmt_card.add_widget(fmt_row)
+        root.add_widget(fmt_card)
+
+        # 4. Главная кнопка запуска
+        self.btn_convert = ActionButton(
+            text="Создать PDF",
+            bg_color=FORMAT_META["pdf"]["accent"],
+            font_size=16,
+            radius=14,
+            size_hint_y=None,
+            height=dp(56),
+        )
+        self.btn_convert.bind(on_release=lambda *_: self.start_conversion())
+        root.add_widget(self.btn_convert)
+
+        # 5. Статус и результат
+        self.status_card = RoundedBox(
+            orientation="vertical",
+            padding=dp(14),
+            spacing=dp(10),
+            size_hint_y=None,
+        )
+        self.status_card.bind(minimum_height=self.status_card.setter("height"))
+
+        self.status_lbl = Label(
+            text="Добавь фото документа, выбери формат и нажми кнопку выше.",
+            font_size=sp(13),
+            color=TEXT_MUTED,
+            halign="center",
+            valign="middle",
+            size_hint_y=None,
+            height=dp(44),
+        )
+        self.status_lbl.bind(
+            size=lambda inst, val: setattr(inst, "text_size", (val[0], None)),
+            texture_size=lambda inst, val: setattr(
+                inst, "height", max(dp(36), val[1] + dp(6))
+            ),
+        )
+        self.status_card.add_widget(self.status_lbl)
+
+        self.btn_open_result = ActionButton(
+            text="Открыть готовый файл",
+            bg_color=(0.18, 0.52, 0.90, 1),
+            font_size=14,
+            radius=12,
+            size_hint_y=None,
+            height=dp(44),
+        )
+        self.btn_open_result.bind(on_release=lambda *_: self.open_saved_file())
+        root.add_widget(self.status_card)
+
+        self._refresh_format_ui()
+        self._refresh_photos_ui()
+        return scroll
+
+    # ---------- Android activity ----------
+
+    def _bind_android_activity(self):
+        if self._activity_bound:
+            return
+        try:
+            from android import activity
+
+            activity.bind(on_activity_result=self._on_activity_result)
+            self._activity_bound = True
+        except Exception as e:
+            self.set_status(f"Ошибка инициализации Android: {e}", error=True)
+
+    def _on_activity_result(self, request_code, result_code, intent):
+        from jnius import autoclass
+
+        Activity = autoclass("android.app.Activity")
+
+        if request_code == REQ_CAPTURE_CAMERA:
+            uri = self._pending_camera_uri
+            self._pending_camera_uri = None
+            if result_code == Activity.RESULT_OK and uri is not None:
+                self._ingest_android_uris([uri])
+            elif uri is not None:
+                self._delete_uri_quietly(uri)
+            return
+
+        if request_code == REQ_PICK_IMAGES:
+            if result_code != Activity.RESULT_OK or intent is None:
+                return
+            uris = []
+            clip = intent.getClipData()
+            if clip is not None:
+                for i in range(clip.getItemCount()):
+                    item_uri = clip.getItemAt(i).getUri()
+                    if item_uri is not None:
+                        uris.append(item_uri)
+            elif intent.getData() is not None:
+                uris.append(intent.getData())
+            if uris:
+                self._ingest_android_uris(uris)
+
+    def _delete_uri_quietly(self, uri):
+        try:
+            from jnius import autoclass, cast
+
+            PythonActivity = autoclass("org.kivy.android.PythonActivity")
+            activity = cast("android.app.Activity", PythonActivity.mActivity)
+            activity.getContentResolver().delete(uri, None, None)
+        except Exception:
+            pass
+
+    def _ingest_android_uris(self, uris):
+        # Копируем сразу из content://, пока действует временное разрешение URI
+        copied_paths = []
+        errors = 0
+        for uri in uris:
+            try:
+                copied_paths.append(copy_uri_to_file(uri, self.cache_dir))
+            except Exception:
+                errors += 1
+
+        if not copied_paths:
+            self.set_status("Не удалось загрузить выбранные фото.", error=True)
+            return
+
+        self._add_paths_with_thumbs(copied_paths, errors)
+
+    # ---------- Добавление и удаление фото ----------
+
+    def _add_paths_with_thumbs(self, paths: list[str], initial_errors: int = 0):
+        self.set_busy(True)
+        self.set_status("Подготавливаю превью...")
+
+        def task():
+            added = []
+            errors = initial_errors
+            for path in paths:
+                try:
+                    thumb = create_thumbnail(path, self.thumb_dir)
+                    added.append({"path": path, "thumb": thumb})
+                except Exception:
+                    errors += 1
+            self._finish_add_items(added, errors)
+
+        threading.Thread(target=task, daemon=True).start()
+
+    @mainthread
+    def _finish_add_items(self, added: list[dict], errors: int):
+        self.items.extend(added)
+        self.set_busy(False)
+        self._refresh_photos_ui()
+        if added:
+            msg = f"Добавлено фото: {len(added)}. Всего: {len(self.items)}."
+            if errors:
+                msg += f" Пропущено с ошибкой: {errors}."
+            self.set_status(msg)
+        else:
+            self.set_status("Не удалось открыть изображения.", error=True)
+
+    @mainthread
+    def remove_photo(self, idx: int):
+        if self.is_busy or not (0 <= idx < len(self.items)):
+            return
+        self.items.pop(idx)
+        self._refresh_photos_ui()
+        self.set_status(f"Осталось фото: {len(self.items)}")
+
+    @mainthread
+    def clear_photos(self):
+        if self.is_busy or not self.items:
+            return
+        self.items.clear()
+        self._hide_open_button()
+        self._refresh_photos_ui()
+        self.set_status("Список фото очищен.")
+
+    # ---------- Камера и Галерея ----------
+
+    def open_camera(self):
+        if self.is_busy:
+            return
+        if platform != "android":
+            self.set_status("Камера доступна на Android. На ПК используй «Галерея».")
+            return
+        try:
+            from jnius import autoclass, cast
+
+            PythonActivity = autoclass("org.kivy.android.PythonActivity")
+            Intent = autoclass("android.content.Intent")
+            ContentValues = autoclass("android.content.ContentValues")
+            MediaStore = autoclass("android.provider.MediaStore")
+            MediaStoreMedia = autoclass("android.provider.MediaStore$Images$Media")
+            JavaString = autoclass("java.lang.String")
+
+            activity = cast("android.app.Activity", PythonActivity.mActivity)
+            values = ContentValues()
+            values.put(
+                JavaString("_display_name"),
+                JavaString(f"photo2doc_{datetime.now():%Y%m%d_%H%M%S}.jpg"),
+            )
+            values.put(JavaString("mime_type"), JavaString("image/jpeg"))
+
+            uri = activity.getContentResolver().insert(
+                MediaStoreMedia.EXTERNAL_CONTENT_URI, values
+            )
+            if uri is None:
+                self.set_status("Не удалось создать файл для снимка.", error=True)
                 return
 
-            def on_result(_permissions, grants):
-                if all(grants):
-                    self.show_picker_popup()
-                else:
-                    self.set_status("Нужно разрешение на доступ к фото")
-
-            request_permissions(missing, on_result)
+            self._pending_camera_uri = uri
+            intent = Intent(MediaStore.ACTION_IMAGE_CAPTURE)
+            intent.putExtra(
+                MediaStore.EXTRA_OUTPUT, cast("android.os.Parcelable", uri)
+            )
+            activity.startActivityForResult(intent, REQ_CAPTURE_CAMERA)
         except Exception as e:
-            self.set_status(f"Ошибка разрешений: {e}")
+            if self._pending_camera_uri is not None:
+                self._delete_uri_quietly(self._pending_camera_uri)
+                self._pending_camera_uri = None
+            self.set_status(f"Не удалось открыть камеру: {e}", error=True)
 
-    @mainthread
-    def show_picker_popup(self):
-        box = BoxLayout(orientation="vertical", spacing=8, padding=8)
+    def open_gallery(self):
+        if self.is_busy:
+            return
+        if platform == "android":
+            try:
+                from jnius import autoclass, cast
+
+                PythonActivity = autoclass("org.kivy.android.PythonActivity")
+                Intent = autoclass("android.content.Intent")
+
+                activity = cast("android.app.Activity", PythonActivity.mActivity)
+                intent = Intent(Intent.ACTION_GET_CONTENT)
+                intent.setType("image/*")
+                intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, True)
+                intent.addCategory(Intent.CATEGORY_OPENABLE)
+                chooser = Intent.createChooser(intent, "Выбери фото")
+                activity.startActivityForResult(chooser, REQ_PICK_IMAGES)
+            except Exception as e:
+                self.set_status(f"Не удалось открыть галерею: {e}", error=True)
+        else:
+            self._open_desktop_picker()
+
+    def _open_desktop_picker(self):
+        box = BoxLayout(orientation="vertical", spacing=dp(8), padding=dp(8))
+        home = os.path.expanduser("~")
         chooser = FileChooserIconView(
-            path=get_initial_picker_dir(),
+            path=home if os.path.isdir(home) else os.getcwd(),
             filters=IMAGE_FILTERS,
             multiselect=True,
         )
-        btn_row = BoxLayout(orientation="horizontal", spacing=8, size_hint_y=0.14)
-        btn_cancel = Button(text="Отмена")
-        btn_ok = Button(text="Готово", background_color=(0.2, 0.55, 0.95, 1))
-        btn_row.add_widget(btn_cancel)
-        btn_row.add_widget(btn_ok)
-
+        row = BoxLayout(
+            orientation="horizontal", spacing=dp(8), size_hint_y=None, height=dp(44)
+        )
+        btn_cancel = ActionButton("Отмена", bg_color=CARD_INNER, radius=10)
+        btn_ok = ActionButton("Добавить", bg_color=BTN_PRIMARY, radius=10)
+        row.add_widget(btn_cancel)
+        row.add_widget(btn_ok)
         box.add_widget(chooser)
-        box.add_widget(btn_row)
+        box.add_widget(row)
 
         popup = Popup(title="Выбор фото", content=box, size_hint=(0.95, 0.9))
 
-        def confirm(_):
-            self.selected_files = [p for p in chooser.selection if os.path.isfile(p)]
-            count = len(self.selected_files)
-            self.set_status(f"Выбрано фото: {count}" if count else "Фото не выбраны")
+        def confirm(*_):
+            paths = [p for p in chooser.selection if os.path.isfile(p)]
             popup.dismiss()
+            if paths:
+                self._add_paths_with_thumbs(paths)
 
-        btn_cancel.bind(on_press=lambda *_: popup.dismiss())
-        btn_ok.bind(on_press=confirm)
+        btn_cancel.bind(on_release=lambda *_: popup.dismiss())
+        btn_ok.bind(on_release=confirm)
         popup.open()
 
-    def make_pdf(self):
-        if not self.selected_files:
-            self.set_status("Сначала выбери фото!")
+    # ---------- Открытие сохранённого файла ----------
+
+    def open_saved_file(self):
+        if platform != "android" or self.last_saved_uri is None:
+            return
+        try:
+            from jnius import autoclass, cast
+
+            PythonActivity = autoclass("org.kivy.android.PythonActivity")
+            Intent = autoclass("android.content.Intent")
+
+            activity = cast("android.app.Activity", PythonActivity.mActivity)
+            mime = MIME_MAP.get(self.last_saved_fmt, "*/*")
+            intent = Intent(Intent.ACTION_VIEW)
+            intent.setDataAndType(self.last_saved_uri, mime)
+            intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            chooser = Intent.createChooser(intent, "Открыть документ")
+            activity.startActivity(chooser)
+        except Exception as e:
+            self.set_status(f"Не удалось открыть файл: {e}", error=True)
+
+    # ---------- Выбор формата и обновление UI ----------
+
+    def select_format(self, fmt_key: str):
+        if self.is_busy:
+            return
+        self.selected_format = fmt_key
+        self._refresh_format_ui()
+
+    @mainthread
+    def _refresh_format_ui(self):
+        for key, card in self.format_cards.items():
+            card.set_active(key == self.selected_format)
+        meta = FORMAT_META[self.selected_format]
+        self.btn_convert.set_text(meta["button"])
+        self.btn_convert.set_base_color(meta["accent"])
+
+    @mainthread
+    def _refresh_photos_ui(self):
+        count = len(self.items)
+        self.photos_title.text = f"1. Фотографии ({count})"
+        self.btn_clear.disabled = self.is_busy or count == 0
+        self.btn_convert.disabled = self.is_busy or count == 0
+
+        self.preview_container.clear_widgets()
+        self.thumb_strip.clear_widgets()
+        if count == 0:
+            self.preview_container.add_widget(self.empty_box)
+        else:
+            for idx, item in enumerate(self.items, start=1):
+                self.thumb_strip.add_widget(
+                    ThumbCard(idx, item["thumb"], on_remove=self.remove_photo)
+                )
+            self.preview_container.add_widget(self.thumb_scroll)
+
+    @mainthread
+    def set_busy(self, busy: bool):
+        self.is_busy = busy
+        self.btn_camera.disabled = busy
+        self.btn_gallery.disabled = busy
+        self.btn_clear.disabled = busy or not self.items
+        self.btn_convert.disabled = busy or not self.items
+        for card in self.format_cards.values():
+            card.disabled = busy
+
+    @mainthread
+    def set_status(self, text: str, error: bool = False, success: bool = False):
+        self.status_lbl.text = text
+        if error:
+            self.status_lbl.color = (0.98, 0.45, 0.45, 1)
+            self.status_card.set_style(border_color=(0.75, 0.25, 0.28, 1))
+        elif success:
+            self.status_lbl.color = (0.45, 0.92, 0.68, 1)
+            self.status_card.set_style(border_color=(0.16, 0.62, 0.42, 1))
+        else:
+            self.status_lbl.color = TEXT_MUTED
+            self.status_card.set_style(border_color=BORDER_SUBTLE)
+
+    @mainthread
+    def _show_open_button(self, uri, fmt: str):
+        self.last_saved_uri = uri
+        self.last_saved_fmt = fmt
+        if uri is not None and self.btn_open_result.parent is None:
+            self.status_card.add_widget(self.btn_open_result)
+
+    @mainthread
+    def _hide_open_button(self):
+        self.last_saved_uri = None
+        self.last_saved_fmt = None
+        if self.btn_open_result.parent is not None:
+            self.status_card.remove_widget(self.btn_open_result)
+
+    # ---------- Конвертация ----------
+
+    def start_conversion(self):
+        if self.is_busy:
+            return
+        if not self.items:
+            self.set_status("Сначала добавь хотя бы одно фото.", error=True)
             return
 
-        files = list(self.selected_files)
+        fmt = self.selected_format
+        files = [item["path"] for item in self.items]
         fallback_dir = self.user_data_dir
+
+        self._hide_open_button()
+        if fmt == "pdf":
+            self._run_pdf(files, fallback_dir)
+        else:
+            self._run_server(fmt, files, fallback_dir)
+
+    def _run_pdf(self, files: list[str], fallback_dir: str):
         self.set_busy(True)
-        self.set_status("Собираю PDF...")
+        self.set_status(f"Собираю PDF из {len(files)} фото...")
 
         def task():
-            pil_images: list[Image.Image] = []
+            pil_images: list[PILImage.Image] = []
             try:
                 pil_images = [load_rgb_image(p, max_side=2000) for p in files]
+                buf = io.BytesIO()
+                pil_images[0].save(
+                    buf,
+                    format="PDF",
+                    save_all=True,
+                    append_images=pil_images[1:],
+                    resolution=150.0,
+                )
                 out_name = f"scan_{datetime.now():%Y%m%d_%H%M%S}.pdf"
-
-                def write_pdf(path: str):
-                    pil_images[0].save(
-                        path,
-                        format="PDF",
-                        save_all=True,
-                        append_images=pil_images[1:],
-                        resolution=150.0,
-                    )
-
-                out_path = save_output(out_name, write_pdf, fallback_dir)
-                self.set_status(f"Готово:\n{out_path}")
+                out_path, uri = save_output(buf.getvalue(), out_name, "pdf", fallback_dir)
+                self.set_status(f"PDF сохранён:\n{out_path}", success=True)
+                self._show_open_button(uri, "pdf")
             except Exception as e:
-                self.set_status(f"Ошибка PDF: {e}")
+                self.set_status(f"Ошибка PDF: {e}", error=True)
             finally:
                 for im in pil_images:
                     im.close()
@@ -276,58 +1083,50 @@ class Photo2DocApp(App):
 
         threading.Thread(target=task, daemon=True).start()
 
-    def send_to_server(self, fmt: str):
-        if not self.selected_files:
-            self.set_status("Сначала выбери фото!")
+    def _run_server(self, fmt: str, files: list[str], fallback_dir: str):
+        if "ВАШ-ПРОЕКТ" in BACKEND_URL or not BACKEND_URL.startswith(
+            ("http://", "https://")
+        ):
+            self.set_status("Укажи реальный BACKEND_URL в main.py.", error=True)
             return
 
-        if "ВАШ-ПРОЕКТ" in BACKEND_URL or not BACKEND_URL.startswith(("http://", "https://")):
-            self.set_status("Укажи реальный BACKEND_URL в main.py")
-            return
-
-        files = list(self.selected_files)
-        fallback_dir = self.user_data_dir
         self.set_busy(True)
-        self.set_status(f"Отправляю на разбор ({fmt.upper()})...")
+        self.set_status(f"Отправляю {len(files)} фото на разбор ({fmt.upper()})...")
 
         def task():
             try:
-                files_payload = [
+                payload = [
                     ("files", (f"page_{idx}.jpg", compress_image(path), "image/jpeg"))
                     for idx, path in enumerate(files)
                 ]
                 with requests.post(
                     BACKEND_URL,
                     data={"fmt": fmt},
-                    files=files_payload,
+                    files=payload,
                     timeout=(10, 120),
                 ) as resp:
                     if resp.status_code != 200:
                         self.set_status(
-                            f"Ошибка сервера ({resp.status_code}): {resp.text[:140]}"
+                            f"Ошибка сервера ({resp.status_code}): {resp.text[:140]}",
+                            error=True,
                         )
                         return
-
-                    content_type = resp.headers.get("Content-Type", "").lower()
+                    ctype = resp.headers.get("Content-Type", "").lower()
                     content = resp.content
-                    if not content or "text/html" in content_type:
-                        self.set_status("Сервер вернул некорректный ответ")
+                    if not content or "text/html" in ctype:
+                        self.set_status("Сервер вернул некорректный ответ.", error=True)
                         return
 
                 out_name = f"scan_{datetime.now():%Y%m%d_%H%M%S}.{fmt}"
-
-                def write_bytes(path: str):
-                    with open(path, "wb") as f:
-                        f.write(content)
-
-                out_path = save_output(out_name, write_bytes, fallback_dir)
-                self.set_status(f"Сохранено:\n{out_path}")
+                out_path, uri = save_output(content, out_name, fmt, fallback_dir)
+                self.set_status(f"Готово! Сохранено:\n{out_path}", success=True)
+                self._show_open_button(uri, fmt)
             except requests.exceptions.Timeout:
-                self.set_status("Таймаут: сервер не ответил вовремя")
+                self.set_status("Таймаут: сервер не ответил вовремя.", error=True)
             except requests.exceptions.ConnectionError:
-                self.set_status("Нет связи с сервером")
+                self.set_status("Нет связи с сервером.", error=True)
             except Exception as e:
-                self.set_status(f"Ошибка: {e}")
+                self.set_status(f"Ошибка: {e}", error=True)
             finally:
                 self.set_busy(False)
 
