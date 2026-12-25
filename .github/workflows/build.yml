@@ -34,6 +34,19 @@ jobs:
           python -m pip install --upgrade pip setuptools
           python -m pip install --upgrade buildozer cython==0.29.36
 
+      - name: Patch Buildozer to skip RC build-tools
+        run: |
+          python -c "
+          import pathlib, buildozer.targets.android as a
+          p = pathlib.Path(a.__file__)
+          txt = p.read_text()
+          old = 'build_tools_versions.append(parse(version))'
+          new = 'build_tools_versions.append(parse(version)) if not parse(version).is_prerelease else None'
+          assert old in txt, f'Line not found in {p}'
+          p.write_text(txt.replace(old, new, 1))
+          print('Patched successfully:', p)
+          "
+
       - name: Cache Buildozer
         uses: actions/cache@v4
         with:
