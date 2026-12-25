@@ -136,24 +136,34 @@ def api_url(path: str) -> str:
     return f"{API_BASE_URL.rstrip('/')}/{path.lstrip('/')}"
 
 
-def open_external_url(url: str):
+def open_telegram_bot(start_param: str = ""):
+    """Открывает сразу приложение Telegram через tg://, при ошибке — https://t.me/."""
+    tg_url = f"tg://resolve?domain={TG_BOT_USERNAME}"
+    web_url = f"https://t.me/{TG_BOT_USERNAME}"
+    if start_param:
+        tg_url += f"&start={start_param}"
+        web_url += f"?start={start_param}"
+
     if platform == "android":
-        try:
-            from jnius import autoclass, cast
+        from jnius import autoclass, cast
 
-            PythonActivity = autoclass("org.kivy.android.PythonActivity")
-            Intent = autoclass("android.content.Intent")
-            Uri = autoclass("android.net.Uri")
-            JavaString = autoclass("java.lang.String")
+        PythonActivity = autoclass("org.kivy.android.PythonActivity")
+        Intent = autoclass("android.content.Intent")
+        Uri = autoclass("android.net.Uri")
+        JavaString = autoclass("java.lang.String")
+        activity = cast("android.app.Activity", PythonActivity.mActivity)
 
-            activity = cast("android.app.Activity", PythonActivity.mActivity)
-            intent = Intent(Intent.ACTION_VIEW, Uri.parse(JavaString(url)))
-            activity.startActivity(intent)
-            return
-        except Exception:
-            pass
+        for candidate in (tg_url, web_url):
+            try:
+                intent = Intent(Intent.ACTION_VIEW, Uri.parse(JavaString(candidate)))
+                activity.startActivity(intent)
+                return
+            except Exception:
+                continue
+        return
+
     try:
-        webbrowser.open(url)
+        webbrowser.open(web_url)
     except Exception:
         pass
 
@@ -1452,6 +1462,20 @@ class Photo2DocApp(App):
 
     # ---------- Авторизация и баланс (Telegram-бот) ----------
 
+    def _dismiss_auth_popup_sync(self):
+        """Синхронное закрытие старого окна (без отложенного @mainthread)."""
+        popup = self._active_auth_popup
+        self._active_auth_popup = None
+        if popup is not None:
+            try:
+                popup.dismiss()
+            except Exception:
+                pass
+
+    @mainthread
+    def _close_active_auth_popup(self):
+        self._dismiss_auth_popup_sync()
+
     @mainthread
     def _apply_auth_pill(self):
         if not self.auth_token or not self.auth_user:
@@ -1512,17 +1536,8 @@ class Photo2DocApp(App):
         self._apply_auth_pill()
 
     @mainthread
-    def _close_active_auth_popup(self):
-        if self._active_auth_popup is not None:
-            try:
-                self._active_auth_popup.dismiss()
-            except Exception:
-                pass
-            self._active_auth_popup = None
-
-    @mainthread
     def open_login_popup(self, hint_msg: str = ""):
-        self._close_active_auth_popup()
+        self._dismiss_auth_popup_sync()
 
         box = BoxLayout(orientation="vertical", spacing=dp(12), padding=dp(14))
 
@@ -1550,9 +1565,7 @@ class Photo2DocApp(App):
             size_hint_y=None,
             height=dp(44),
         )
-        btn_bot.bind(
-            on_release=lambda *_: open_external_url(f"https://t.me/{TG_BOT_USERNAME}")
-        )
+        btn_bot.bind(on_release=lambda *_: open_telegram_bot())
         box.add_widget(btn_bot)
 
         code_input = TextInput(
@@ -1664,14 +1677,10 @@ class Photo2DocApp(App):
 
     @mainthread
     def open_profile_popup(self, hint_msg: str = ""):
-        self._close_active_auth_popup()
+        self._dismiss_auth_popup_sync()
         user = self.auth_user or {}
 
         box = BoxLayout(orientation="vertical", spacing=dp(10), padding=dp(14))
-
-        nick = f"@{user.get('username')}" if user.get("username") else "без ника"
-        phone = user.get("phone") or "не указан"
-        credits = int(user.get("credits", 0))
 
         def profile_text(u):
             n = f"@{u.get('username')}" if u.get("username") else "без ника"
@@ -1736,11 +1745,7 @@ class Photo2DocApp(App):
             size_hint_y=None,
             height=dp(46),
         )
-        btn_topup.bind(
-            on_release=lambda *_: open_external_url(
-                f"https://t.me/{TG_BOT_USERNAME}?start=buy"
-            )
-        )
+        btn_topup.bind(on_release=lambda *_: open_telegram_bot("buy"))
         box.add_widget(btn_topup)
 
         row = BoxLayout(
