@@ -26,8 +26,7 @@ from kivy.utils import platform
 from PIL import Image as PILImage
 from PIL import ImageFilter, ImageOps
 
-# Вставь сюда свой рабочий адрес Amvera (с /convert или без — допишется само):
-BACKEND_URL = "https://photo2dock-dima86.mia0.amvera.dev"
+BACKEND_URL = "https://photo2dock-dima86.mia0.amvera.dev/convert"
 
 REQ_PICK_IMAGES = 1001
 REQ_CAPTURE_CAMERA = 1002
@@ -260,7 +259,6 @@ def cm_to_px_150dpi(cm: float) -> int:
 def make_pdf_page(
     path: str, opts: dict, apply_scan_filter: bool = True
 ) -> PILImage.Image:
-    """Готовит страницу A4/Letter с выбранными полями, ориентацией и скан-фильтром."""
     src = load_rgb_image(path, max_side=1800)
     try:
         base_w, base_h = (
@@ -594,7 +592,12 @@ class CheckBadge(Widget):
         self.bind(pos=self._redraw, size=self._redraw)
         self.set_active(active)
 
+    def set_accent(self, accent):
+        self._accent = accent
+        self.set_active(self._is_active)
+
     def set_active(self, active: bool):
+        self._is_active = active
         if active:
             self._c_outer.rgba = self._accent
             self._c_inner.rgba = self._accent
@@ -642,21 +645,35 @@ class DeleteBadge(ButtonBehavior, Widget):
 
 
 class OptionToggle(ButtonBehavior, RoundedBox):
-    def __init__(self, text, active=False, accent=ACCENT_TEAL, on_toggle=None, **kwargs):
+    """Переключатель с автовысотой, опциональным подзаголовком и подсветкой активного состояния."""
+
+    def __init__(
+        self,
+        text,
+        subtitle="",
+        active=False,
+        accent=ACCENT_TEAL,
+        on_toggle=None,
+        highlight_border=False,
+        **kwargs,
+    ):
+        self._accent = accent
+        self._active = active
+        self._on_toggle = on_toggle
+        self._highlight_border = highlight_border
+
         super().__init__(
             orientation="horizontal",
             bg_color=(0.08, 0.11, 0.15, 1),
             border_color=BORDER_SUBTLE,
             border_width=1.0,
             radius=12,
-            padding=[dp(12), dp(8), dp(12), dp(8)],
+            padding=[dp(12), dp(10), dp(12), dp(10)],
             spacing=dp(10),
             size_hint_y=None,
-            height=dp(44),
+            height=dp(58 if subtitle else 44),
             **kwargs,
         )
-        self._active = active
-        self._on_toggle = on_toggle
 
         badge_wrap = BoxLayout(size_hint=(None, 1), width=dp(24))
         self.badge = CheckBadge(accent=accent, active=active)
@@ -664,22 +681,86 @@ class OptionToggle(ButtonBehavior, RoundedBox):
         badge_wrap.add_widget(self.badge)
         self.add_widget(badge_wrap)
 
+        self.text_box = BoxLayout(
+            orientation="vertical",
+            spacing=dp(2),
+            size_hint_y=None,
+            pos_hint={"center_y": 0.5},
+        )
+        self.text_box.bind(minimum_height=self.text_box.setter("height"))
+
         self.lbl = Label(
             text=text,
-            font_size=sp(12.5),
+            font_size=sp(13 if subtitle else 12.5),
+            bold=bool(subtitle),
             color=TEXT_PRIMARY if active else TEXT_MUTED,
             halign="left",
             valign="middle",
+            size_hint_y=None,
+            height=dp(20),
         )
-        self.lbl.bind(size=self.lbl.setter("text_size"))
-        self.add_widget(self.lbl)
+        self.lbl.bind(
+            width=lambda inst, w: setattr(inst, "text_size", (max(1, w), None)),
+            texture_size=lambda inst, ts: setattr(
+                inst, "height", max(dp(18), ts[1] + dp(2))
+            ),
+        )
+        self.text_box.add_widget(self.lbl)
+
+        self.sub_lbl = None
+        if subtitle:
+            self.sub_lbl = Label(
+                text=subtitle,
+                font_size=sp(11),
+                color=TEXT_MUTED,
+                halign="left",
+                valign="middle",
+                size_hint_y=None,
+                height=dp(16),
+            )
+            self.sub_lbl.bind(
+                width=lambda inst, w: setattr(inst, "text_size", (max(1, w), None)),
+                texture_size=lambda inst, ts: setattr(
+                    inst, "height", max(dp(15), ts[1] + dp(2))
+                ),
+            )
+            self.text_box.add_widget(self.sub_lbl)
+
+        self.add_widget(self.text_box)
+        self._min_height = dp(56 if subtitle else 44)
+        self.text_box.bind(height=self._sync_height)
 
         self.bind(on_release=self._handle_press)
+        self._apply_style()
+
+    def _sync_height(self, *_):
+        self.height = max(self._min_height, self.text_box.height + dp(20))
+
+    def set_accent(self, accent):
+        self._accent = accent
+        self.badge.set_accent(accent)
+        self._apply_style()
 
     def set_value(self, active: bool):
         self._active = active
         self.badge.set_active(active)
-        self.lbl.color = TEXT_PRIMARY if active else TEXT_MUTED
+        self._apply_style()
+
+    def _apply_style(self):
+        self.lbl.color = TEXT_PRIMARY if self._active else TEXT_MUTED
+        if self._highlight_border and self._active:
+            r, g, b, _ = self._accent
+            self.set_style(
+                bg_color=(r * 0.16 + 0.07, g * 0.16 + 0.07, b * 0.16 + 0.10, 1),
+                border_color=self._accent,
+                border_width=1.4,
+            )
+        else:
+            self.set_style(
+                bg_color=(0.08, 0.11, 0.15, 1),
+                border_color=BORDER_SUBTLE,
+                border_width=1.0,
+            )
 
     def _handle_press(self, *_):
         self.set_value(not self._active)
@@ -688,8 +769,6 @@ class OptionToggle(ButtonBehavior, RoundedBox):
 
 
 class StepperRow(BoxLayout):
-    """Удобная строка с кнопками - / значение / + для пальца."""
-
     def __init__(self, title, value, step, lo, hi, unit, on_change, **kwargs):
         super().__init__(
             orientation="horizontal",
@@ -842,6 +921,8 @@ class FormatCard(ButtonBehavior, RoundedBox):
 
 
 class SettingsSummaryRow(ButtonBehavior, RoundedBox):
+    """Автоматически подстраивает высоту под 1 или 2 строки текста — ничего не обрезается."""
+
     def __init__(self, on_open, **kwargs):
         super().__init__(
             orientation="horizontal",
@@ -852,10 +933,17 @@ class SettingsSummaryRow(ButtonBehavior, RoundedBox):
             padding=[dp(12), dp(10), dp(12), dp(10)],
             spacing=dp(10),
             size_hint_y=None,
-            height=dp(58),
+            height=dp(62),
             **kwargs,
         )
-        text_box = BoxLayout(orientation="vertical", spacing=dp(2))
+        self.text_box = BoxLayout(
+            orientation="vertical",
+            spacing=dp(3),
+            size_hint_y=None,
+            pos_hint={"center_y": 0.5},
+        )
+        self.text_box.bind(minimum_height=self.text_box.setter("height"))
+
         title = Label(
             text="Настройки форматирования",
             font_size=sp(13.5),
@@ -866,20 +954,31 @@ class SettingsSummaryRow(ButtonBehavior, RoundedBox):
             size_hint_y=None,
             height=dp(20),
         )
-        title.bind(size=title.setter("text_size"))
+        title.bind(
+            width=lambda inst, w: setattr(inst, "text_size", (max(1, w), None)),
+            texture_size=lambda inst, ts: setattr(
+                inst, "height", max(dp(19), ts[1] + dp(2))
+            ),
+        )
+
         self.summary_lbl = Label(
             text="",
             font_size=sp(11.5),
             color=TEXT_MUTED,
             halign="left",
-            valign="middle",
+            valign="top",
             size_hint_y=None,
             height=dp(18),
         )
-        self.summary_lbl.bind(size=self.summary_lbl.setter("text_size"))
-        text_box.add_widget(title)
-        text_box.add_widget(self.summary_lbl)
-        self.add_widget(text_box)
+        self.summary_lbl.bind(
+            width=lambda inst, w: setattr(inst, "text_size", (max(1, w), None)),
+            texture_size=lambda inst, ts: setattr(
+                inst, "height", max(dp(17), ts[1] + dp(4))
+            ),
+        )
+        self.text_box.add_widget(title)
+        self.text_box.add_widget(self.summary_lbl)
+        self.add_widget(self.text_box)
 
         hint = Label(
             text="Изм. >",
@@ -894,7 +993,11 @@ class SettingsSummaryRow(ButtonBehavior, RoundedBox):
         hint.bind(size=hint.setter("text_size"))
         self.add_widget(hint)
 
+        self.text_box.bind(height=self._sync_height)
         self.bind(on_release=lambda *_: on_open())
+
+    def _sync_height(self, *_):
+        self.height = max(dp(60), self.text_box.height + dp(22))
 
     def set_summary(self, text: str):
         self.summary_lbl.text = text
@@ -963,24 +1066,37 @@ class Photo2DocApp(App):
     def _settings_path(self) -> str:
         return os.path.join(self.user_data_dir, "format_settings.json")
 
-    def _load_format_options(self) -> dict:
+    def _load_prefs(self):
         opts = dict(DEFAULT_OPTIONS)
+        handwriting = False
+        scan_filter = True
         path = self._settings_path()
         try:
             if os.path.isfile(path):
                 with open(path, "r", encoding="utf-8") as f:
                     saved = json.load(f)
                 if isinstance(saved, dict):
-                    opts.update({k: saved[k] for k in DEFAULT_OPTIONS if k in saved})
+                    src = saved.get("options", saved)
+                    if isinstance(src, dict):
+                        opts.update({k: src[k] for k in DEFAULT_OPTIONS if k in src})
+                    if "handwriting" in saved:
+                        handwriting = bool(saved["handwriting"])
+                    if "scan_filter" in saved:
+                        scan_filter = bool(saved["scan_filter"])
         except Exception:
             pass
-        return opts
+        return opts, handwriting, scan_filter
 
-    def _save_format_options(self):
+    def _save_prefs(self):
         try:
             os.makedirs(self.user_data_dir, exist_ok=True)
+            payload = {
+                "options": self.fmt_options,
+                "handwriting": self.handwriting_enabled,
+                "scan_filter": self.scan_filter_enabled,
+            }
             with open(self._settings_path(), "w", encoding="utf-8") as f:
-                json.dump(self.fmt_options, f, ensure_ascii=False, indent=2)
+                json.dump(payload, f, ensure_ascii=False, indent=2)
         except Exception:
             pass
 
@@ -988,8 +1104,9 @@ class Photo2DocApp(App):
         self.title = "Photo2Doc"
         self.items: list[dict] = []
         self.selected_format = "pdf"
-        self.scan_filter_enabled = True
-        self.fmt_options = self._load_format_options()
+        self.fmt_options, self.handwriting_enabled, self.scan_filter_enabled = (
+            self._load_prefs()
+        )
         self.is_busy = False
         self.last_saved_uri = None
         self.last_saved_fmt = None
@@ -1180,11 +1297,20 @@ class Photo2DocApp(App):
         self.settings_row = SettingsSummaryRow(on_open=self.open_formatting_popup)
         self.fmt_card.add_widget(self.settings_row)
 
+        # Контекстные переключатели под «Настройками форматирования»
         self.scan_toggle = OptionToggle(
-            text="Скан-фильтр PDF: белый фон и чёткий текст",
+            text="Скан-фильтр PDF: белый фон и чёткость",
             active=self.scan_filter_enabled,
             accent=FORMAT_META["pdf"]["accent"],
             on_toggle=self._set_scan_filter,
+        )
+        self.handwriting_toggle = OptionToggle(
+            text="Рукописный текст",
+            subtitle="Фото 2000 px и точный разбор курсива",
+            active=self.handwriting_enabled,
+            accent=FORMAT_META["docx"]["accent"],
+            highlight_border=True,
+            on_toggle=self._set_handwriting,
         )
         root.add_widget(self.fmt_card)
 
@@ -1260,7 +1386,6 @@ class Photo2DocApp(App):
         sv.add_widget(body)
         outer.add_widget(sv)
 
-        # Шрифт
         body.add_widget(_section_title("Шрифт (Word / Excel)"))
         font_grid = GridLayout(cols=2, spacing=dp(8), size_hint_y=None, height=dp(130))
         font_chips = {}
@@ -1277,14 +1402,12 @@ class Photo2DocApp(App):
             font_grid.add_widget(chip)
         body.add_widget(font_grid)
 
-        # Размер шрифта
         step_font_size = StepperRow(
             "Размер шрифта", draft["font_size"], 1, 8, 28, "pt",
             on_change=lambda v: draft.__setitem__("font_size", v),
         )
         body.add_widget(step_font_size)
 
-        # Межстрочный интервал
         body.add_widget(_section_title("Межстрочный интервал (Word)"))
         ls_row = BoxLayout(
             orientation="horizontal", spacing=dp(8), size_hint_y=None, height=dp(38)
@@ -1303,7 +1426,6 @@ class Photo2DocApp(App):
             ls_row.add_widget(chip)
         body.add_widget(ls_row)
 
-        # Выравнивание
         body.add_widget(_section_title("Выравнивание текста"))
         align_row = BoxLayout(
             orientation="horizontal", spacing=dp(6), size_hint_y=None, height=dp(38)
@@ -1322,7 +1444,6 @@ class Photo2DocApp(App):
             align_row.add_widget(chip)
         body.add_widget(align_row)
 
-        # Абзац (Word)
         body.add_widget(_section_title("Абзац (Word)"))
         step_indent = StepperRow(
             "Красная строка", draft["first_line_indent"], 0.25, 0.0, 3.0, "см",
@@ -1335,7 +1456,6 @@ class Photo2DocApp(App):
         body.add_widget(step_indent)
         body.add_widget(step_space)
 
-        # Поля страницы
         body.add_widget(_section_title("Поля страницы (см)"))
         preset_row = BoxLayout(
             orientation="horizontal", spacing=dp(6), size_hint_y=None, height=dp(38)
@@ -1378,7 +1498,6 @@ class Photo2DocApp(App):
         body.add_widget(step_m_left)
         body.add_widget(step_m_right)
 
-        # Лист и ориентация
         body.add_widget(_section_title("Лист и ориентация"))
         sheet_row = BoxLayout(
             orientation="horizontal", spacing=dp(8), size_hint_y=None, height=dp(38)
@@ -1408,7 +1527,6 @@ class Photo2DocApp(App):
             sheet_row.add_widget(chip)
         body.add_widget(sheet_row)
 
-        # Переключатели Word & Excel
         body.add_widget(_section_title("Дополнительно"))
         tog_pages = OptionToggle(
             "Нумерация страниц (Word)",
@@ -1443,7 +1561,6 @@ class Photo2DocApp(App):
         for t in (tog_pages, tog_borders, tog_header, tog_wrap, tog_zebra):
             body.add_widget(t)
 
-        # Нижние кнопки
         btn_row = BoxLayout(
             orientation="horizontal", spacing=dp(10), size_hint_y=None, height=dp(48)
         )
@@ -1494,7 +1611,7 @@ class Photo2DocApp(App):
 
         def do_save(*_):
             self.fmt_options = dict(draft)
-            self._save_format_options()
+            self._save_prefs()
             self._apply_format_ui()
             popup.dismiss()
             self.set_status("Настройки форматирования сохранены.")
@@ -1740,10 +1857,15 @@ class Photo2DocApp(App):
         except Exception as e:
             self.set_status(f"Не удалось открыть файл: {e}", error=True)
 
-    # ---------- Выбор формата и обновление UI ----------
+    # ---------- Выбор формата и переключатели ----------
 
     def _set_scan_filter(self, enabled: bool):
         self.scan_filter_enabled = enabled
+        self._save_prefs()
+
+    def _set_handwriting(self, enabled: bool):
+        self.handwriting_enabled = enabled
+        self._save_prefs()
 
     def select_format(self, fmt_key: str):
         if self.is_busy:
@@ -1761,11 +1883,18 @@ class Photo2DocApp(App):
             format_summary(self.fmt_options, self.selected_format)
         )
 
+        # Показываем ровно один контекстный переключатель под «Настройками форматирования»
         if self.selected_format == "pdf":
+            if self.handwriting_toggle.parent is not None:
+                self.fmt_card.remove_widget(self.handwriting_toggle)
             if self.scan_toggle.parent is None:
                 self.fmt_card.add_widget(self.scan_toggle)
-        elif self.scan_toggle.parent is not None:
-            self.fmt_card.remove_widget(self.scan_toggle)
+        else:
+            if self.scan_toggle.parent is not None:
+                self.fmt_card.remove_widget(self.scan_toggle)
+            self.handwriting_toggle.set_accent(meta["accent"])
+            if self.handwriting_toggle.parent is None:
+                self.fmt_card.add_widget(self.handwriting_toggle)
 
     def _apply_photos_ui(self):
         count = len(self.items)
@@ -1793,6 +1922,7 @@ class Photo2DocApp(App):
         self.btn_convert.disabled = busy or not self.items
         self.settings_row.disabled = busy
         self.scan_toggle.disabled = busy
+        self.handwriting_toggle.disabled = busy
         for card in self.format_cards.values():
             card.disabled = busy
 
@@ -1841,7 +1971,7 @@ class Photo2DocApp(App):
         if fmt == "pdf":
             self._run_pdf(files, fallback_dir, opts, self.scan_filter_enabled)
         else:
-            self._run_server(fmt, files, fallback_dir, opts)
+            self._run_server(fmt, files, fallback_dir, opts, self.handwriting_enabled)
 
     def _run_pdf(
         self, files: list[str], fallback_dir: str, opts: dict, scan_filter: bool
@@ -1879,21 +2009,39 @@ class Photo2DocApp(App):
 
         threading.Thread(target=task, daemon=True).start()
 
-    def _run_server(self, fmt: str, files: list[str], fallback_dir: str, opts: dict):
-        if "ВАШ-ПРОЕКТ" in BACKEND_URL or not BACKEND_URL.startswith(
-            ("http://", "https://")
-        ):
+    def _run_server(
+        self,
+        fmt: str,
+        files: list[str],
+        fallback_dir: str,
+        opts: dict,
+        handwriting: bool,
+    ):
+        url = resolve_backend_url()
+        if "ВАШ-ПРОЕКТ" in url or not url.startswith(("http://", "https://")):
             self.set_status("Укажи реальный BACKEND_URL в main.py.", error=True)
             return
 
-        url = resolve_backend_url()
         self.set_busy(True)
-        self.set_status(f"Отправляю {len(files)} фото на разбор ({fmt.upper()})...")
+        mode_txt = ", рукописный" if handwriting else ""
+        self.set_status(
+            f"Отправляю {len(files)} фото на разбор ({fmt.upper()}{mode_txt})..."
+        )
+
+        max_side = 2000 if handwriting else 1400
+        quality = 88 if handwriting else 82
 
         def task():
             try:
                 payload = [
-                    ("files", (f"page_{idx}.jpg", compress_image(path), "image/jpeg"))
+                    (
+                        "files",
+                        (
+                            f"page_{idx}.jpg",
+                            compress_image(path, max_side=max_side, quality=quality),
+                            "image/jpeg",
+                        ),
+                    )
                     for idx, path in enumerate(files)
                 ]
                 with requests.post(
@@ -1901,13 +2049,14 @@ class Photo2DocApp(App):
                     data={
                         "fmt": fmt,
                         "options": json.dumps(opts, ensure_ascii=False),
+                        "handwriting": "1" if handwriting else "0",
                     },
                     files=payload,
-                    timeout=(10, 120),
+                    timeout=(10, 130),
                 ) as resp:
                     if resp.status_code != 200:
                         self.set_status(
-                            f"Ошибка сервера ({resp.status_code})\n{url}\n{resp.text[:140]}",
+                            f"Ошибка сервера ({resp.status_code})\n{resp.text[:180]}",
                             error=True,
                         )
                         return
