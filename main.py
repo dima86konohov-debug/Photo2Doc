@@ -1,6 +1,7 @@
 import io
 import os
 import threading
+import traceback
 import uuid
 from datetime import datetime
 
@@ -60,7 +61,7 @@ FORMAT_META = {
 BG_DARK = (0.055, 0.070, 0.098, 1)
 CARD_BG = (0.098, 0.122, 0.165, 1)
 CARD_INNER = (0.133, 0.165, 0.220, 1)
-BORDER_SUBTLE = (0.19, 0.23, 0.30, 1)
+BORDER_SUBTLE = (0.20, 0.24, 0.32, 1)
 TEXT_PRIMARY = (0.95, 0.96, 0.98, 1)
 TEXT_MUTED = (0.58, 0.64, 0.74, 1)
 BTN_PRIMARY = (0.24, 0.51, 0.96, 1)
@@ -75,6 +76,39 @@ IMAGE_FILTERS = [
 ]
 
 Window.clearcolor = BG_DARK
+
+
+def save_crash_log(err_text: str):
+    try:
+        with open(
+            "/storage/emulated/0/Download/photo2doc_crash.txt",
+            "w",
+            encoding="utf-8",
+        ) as f:
+            f.write(err_text)
+    except Exception:
+        pass
+
+
+def build_error_widget(err_text: str) -> ScrollView:
+    sv = ScrollView(do_scroll_x=False)
+    box = BoxLayout(orientation="vertical", padding=dp(14), size_hint_y=None)
+    box.bind(minimum_height=box.setter("height"))
+    lbl = Label(
+        text="Ошибка запуска:\n\n" + err_text,
+        color=(1, 0.55, 0.55, 1),
+        font_size=sp(12),
+        halign="left",
+        valign="top",
+        size_hint_y=None,
+    )
+    lbl.bind(
+        width=lambda inst, w: setattr(inst, "text_size", (max(1, w), None)),
+        texture_size=lambda inst, ts: setattr(inst, "height", ts[1] + dp(12)),
+    )
+    box.add_widget(lbl)
+    sv.add_widget(box)
+    return sv
 
 
 # ---------- Работа с изображениями ----------
@@ -213,6 +247,8 @@ def copy_uri_to_file(uri, cache_dir: str) -> str:
 # ---------- UI-компоненты ----------
 
 class RoundedBox(BoxLayout):
+    """Скруглённая карточка на двух вложенных RoundedRectangle (надёжно на всех версиях Kivy)."""
+
     def __init__(
         self,
         bg_color=CARD_BG,
@@ -222,41 +258,42 @@ class RoundedBox(BoxLayout):
         **kwargs,
     ):
         super().__init__(**kwargs)
-        self._bg_color = bg_color
-        self._border_color = border_color
         self._border_width = border_width
         self._radius = radius
 
         with self.canvas.before:
-            self._c_bg = Color(*bg_color)
-            self._rect = RoundedRectangle(radius=[dp(radius)])
             self._c_border = Color(*border_color)
-            self._border = Line(width=dp(border_width))
+            self._border_rect = RoundedRectangle(radius=[dp(radius)])
+            self._c_bg = Color(*bg_color)
+            self._fill_rect = RoundedRectangle(radius=[dp(max(0, radius - border_width))])
 
         self.bind(pos=self._update_canvas, size=self._update_canvas)
 
     def _update_canvas(self, *_):
-        self._rect.pos = self.pos
-        self._rect.size = self.size
         bw = dp(self._border_width)
-        self._border.rounded_rectangle = (
-            self.x + bw / 2,
-            self.y + bw / 2,
-            max(0, self.width - bw),
-            max(0, self.height - bw),
-            dp(self._radius),
-        )
+        w = max(0.0, float(self.width))
+        h = max(0.0, float(self.height))
+        iw = max(0.0, w - 2.0 * bw)
+        ih = max(0.0, h - 2.0 * bw)
+
+        r_outer = max(0.0, min(dp(self._radius), w / 2.0, h / 2.0))
+        r_inner = max(0.0, min(r_outer - bw, iw / 2.0, ih / 2.0))
+
+        self._border_rect.pos = self.pos
+        self._border_rect.size = (w, h)
+        self._border_rect.radius = [r_outer]
+
+        self._fill_rect.pos = (self.x + bw, self.y + bw)
+        self._fill_rect.size = (iw, ih)
+        self._fill_rect.radius = [r_inner]
 
     def set_style(self, bg_color=None, border_color=None, border_width=None):
         if bg_color is not None:
-            self._bg_color = bg_color
             self._c_bg.rgba = bg_color
         if border_color is not None:
-            self._border_color = border_color
             self._c_border.rgba = border_color
         if border_width is not None:
             self._border_width = border_width
-            self._border.width = dp(border_width)
         self._update_canvas()
 
 
@@ -265,23 +302,24 @@ class ActionButton(ButtonBehavior, RoundedBox):
         self,
         text="",
         bg_color=BTN_PRIMARY,
-        border_color=(0, 0, 0, 0),
+        border_color=None,
         text_color=TEXT_PRIMARY,
         font_size=15,
         bold=True,
         radius=14,
         **kwargs,
     ):
+        self._base_bg = bg_color
+        self._base_border = border_color if border_color is not None else bg_color
+        self._base_text_color = text_color
         super().__init__(
             bg_color=bg_color,
-            border_color=border_color,
+            border_color=self._base_border,
             border_width=1.0,
             radius=radius,
             padding=[dp(12), dp(8), dp(12), dp(8)],
             **kwargs,
         )
-        self._base_bg = bg_color
-        self._base_text_color = text_color
         self.label = Label(
             text=text,
             font_size=sp(font_size),
@@ -296,6 +334,7 @@ class ActionButton(ButtonBehavior, RoundedBox):
 
     def set_base_color(self, color):
         self._base_bg = color
+        self._base_border = color
         self._refresh_visual()
 
     def set_text(self, text: str):
@@ -303,52 +342,53 @@ class ActionButton(ButtonBehavior, RoundedBox):
 
     def _refresh_visual(self, *_):
         if self.disabled:
-            self.set_style(bg_color=BTN_PRIMARY_DIM)
+            self.set_style(bg_color=BTN_PRIMARY_DIM, border_color=BORDER_SUBTLE)
             self.label.color = TEXT_MUTED
         elif self.state == "down":
             r, g, b, a = self._base_bg
-            self.set_style(bg_color=(r * 0.80, g * 0.80, b * 0.80, a))
+            dim = (r * 0.80, g * 0.80, b * 0.80, a)
+            self.set_style(bg_color=dim, border_color=dim)
             self.label.color = self._base_text_color
         else:
-            self.set_style(bg_color=self._base_bg)
+            self.set_style(bg_color=self._base_bg, border_color=self._base_border)
             self.label.color = self._base_text_color
 
 
 class CheckBadge(Widget):
-    """Векторная галочка в круге — отображается одинаково на всех шрифтах."""
+    """Векторная галочка в круге (два вложенных Ellipse + Line)."""
 
     def __init__(self, accent, active=False, **kwargs):
         super().__init__(size_hint=(None, None), size=(dp(22), dp(22)), **kwargs)
         self._accent = accent
-        self._active = active
         with self.canvas:
-            self._c_circle = Color(0, 0, 0, 0)
-            self._fill = Ellipse()
-            self._c_ring = Color(*BORDER_SUBTLE)
-            self._ring = Line(width=dp(1.6))
+            self._c_outer = Color(0.38, 0.44, 0.54, 1)
+            self._outer = Ellipse()
+            self._c_inner = Color(*CARD_INNER)
+            self._inner = Ellipse()
             self._c_mark = Color(1, 1, 1, 0)
             self._mark = Line(width=dp(2.0), cap="round", joint="round")
         self.bind(pos=self._redraw, size=self._redraw)
         self.set_active(active)
 
     def set_active(self, active: bool):
-        self._active = active
         if active:
-            self._c_circle.rgba = self._accent
-            self._c_ring.rgba = self._accent
+            self._c_outer.rgba = self._accent
+            self._c_inner.rgba = self._accent
             self._c_mark.rgba = (1, 1, 1, 1)
         else:
-            self._c_circle.rgba = (0, 0, 0, 0)
-            self._c_ring.rgba = (0.38, 0.44, 0.54, 1)
+            self._c_outer.rgba = (0.38, 0.44, 0.54, 1)
+            self._c_inner.rgba = CARD_INNER
             self._c_mark.rgba = (0, 0, 0, 0)
         self._redraw()
 
     def _redraw(self, *_):
         x, y = self.pos
         w, h = self.size
-        self._fill.pos = (x, y)
-        self._fill.size = (w, h)
-        self._ring.circle = (x + w / 2, y + h / 2, min(w, h) / 2 - dp(1))
+        bw = dp(1.8)
+        self._outer.pos = (x, y)
+        self._outer.size = (w, h)
+        self._inner.pos = (x + bw, y + bw)
+        self._inner.size = (max(0.0, w - 2 * bw), max(0.0, h - 2 * bw))
         self._mark.points = [
             x + w * 0.27, y + h * 0.50,
             x + w * 0.44, y + h * 0.32,
@@ -470,7 +510,8 @@ class ThumbCard(FloatLayout):
 
         num_bg = RoundedBox(
             bg_color=(0.05, 0.07, 0.10, 0.85),
-            border_color=(0, 0, 0, 0),
+            border_color=(0.05, 0.07, 0.10, 0.85),
+            border_width=0.5,
             radius=8,
             size_hint=(None, None),
             size=(dp(28), dp(22)),
@@ -489,8 +530,16 @@ class ThumbCard(FloatLayout):
 
 class Photo2DocApp(App):
     def build(self):
+        try:
+            return self._build_ui()
+        except Exception:
+            err = traceback.format_exc()
+            save_crash_log(err)
+            return build_error_widget(err)
+
+    def _build_ui(self):
         self.title = "Photo2Doc"
-        self.items: list[dict] = []  # [{"path": str, "thumb": str}]
+        self.items: list[dict] = []
         self.selected_format = "pdf"
         self.is_busy = False
         self.last_saved_uri = None
@@ -553,7 +602,7 @@ class Photo2DocApp(App):
         photos_card.bind(minimum_height=photos_card.setter("height"))
 
         photos_header = BoxLayout(
-            orientation="horizontal", size_hint_y=None, height=dp(28), spacing=dp(8)
+            orientation="horizontal", size_hint_y=None, height=dp(30), spacing=dp(8)
         )
         self.photos_title = Label(
             text="1. Фотографии (0)",
@@ -575,7 +624,7 @@ class Photo2DocApp(App):
             bold=False,
             radius=10,
             size_hint=(None, None),
-            size=(dp(88), dp(28)),
+            size=(dp(88), dp(30)),
         )
         self.btn_clear.bind(on_release=lambda *_: self.clear_photos())
         photos_header.add_widget(self.btn_clear)
@@ -707,7 +756,7 @@ class Photo2DocApp(App):
             height=dp(44),
         )
         self.status_lbl.bind(
-            size=lambda inst, val: setattr(inst, "text_size", (val[0], None)),
+            size=lambda inst, val: setattr(inst, "text_size", (max(1, val[0]), None)),
             texture_size=lambda inst, val: setattr(
                 inst, "height", max(dp(36), val[1] + dp(6))
             ),
@@ -725,8 +774,9 @@ class Photo2DocApp(App):
         self.btn_open_result.bind(on_release=lambda *_: self.open_saved_file())
         root.add_widget(self.status_card)
 
-        self._refresh_format_ui()
-        self._refresh_photos_ui()
+        # Обновляем состояние синхронно прямо в build()
+        self._apply_format_ui()
+        self._apply_photos_ui()
         return scroll
 
     # ---------- Android activity ----------
@@ -743,33 +793,36 @@ class Photo2DocApp(App):
             self.set_status(f"Ошибка инициализации Android: {e}", error=True)
 
     def _on_activity_result(self, request_code, result_code, intent):
-        from jnius import autoclass
+        try:
+            from jnius import autoclass
 
-        Activity = autoclass("android.app.Activity")
+            Activity = autoclass("android.app.Activity")
 
-        if request_code == REQ_CAPTURE_CAMERA:
-            uri = self._pending_camera_uri
-            self._pending_camera_uri = None
-            if result_code == Activity.RESULT_OK and uri is not None:
-                self._ingest_android_uris([uri])
-            elif uri is not None:
-                self._delete_uri_quietly(uri)
-            return
-
-        if request_code == REQ_PICK_IMAGES:
-            if result_code != Activity.RESULT_OK or intent is None:
+            if request_code == REQ_CAPTURE_CAMERA:
+                uri = self._pending_camera_uri
+                self._pending_camera_uri = None
+                if result_code == Activity.RESULT_OK and uri is not None:
+                    self._ingest_android_uris([uri])
+                elif uri is not None:
+                    self._delete_uri_quietly(uri)
                 return
-            uris = []
-            clip = intent.getClipData()
-            if clip is not None:
-                for i in range(clip.getItemCount()):
-                    item_uri = clip.getItemAt(i).getUri()
-                    if item_uri is not None:
-                        uris.append(item_uri)
-            elif intent.getData() is not None:
-                uris.append(intent.getData())
-            if uris:
-                self._ingest_android_uris(uris)
+
+            if request_code == REQ_PICK_IMAGES:
+                if result_code != Activity.RESULT_OK or intent is None:
+                    return
+                uris = []
+                clip = intent.getClipData()
+                if clip is not None:
+                    for i in range(clip.getItemCount()):
+                        item_uri = clip.getItemAt(i).getUri()
+                        if item_uri is not None:
+                            uris.append(item_uri)
+                elif intent.getData() is not None:
+                    uris.append(intent.getData())
+                if uris:
+                    self._ingest_android_uris(uris)
+        except Exception as e:
+            self.set_status(f"Ошибка обработки фото: {e}", error=True)
 
     def _delete_uri_quietly(self, uri):
         try:
@@ -782,7 +835,6 @@ class Photo2DocApp(App):
             pass
 
     def _ingest_android_uris(self, uris):
-        # Копируем сразу из content://, пока действует временное разрешение URI
         copied_paths = []
         errors = 0
         for uri in uris:
@@ -820,7 +872,7 @@ class Photo2DocApp(App):
     def _finish_add_items(self, added: list[dict], errors: int):
         self.items.extend(added)
         self.set_busy(False)
-        self._refresh_photos_ui()
+        self._apply_photos_ui()
         if added:
             msg = f"Добавлено фото: {len(added)}. Всего: {len(self.items)}."
             if errors:
@@ -834,7 +886,7 @@ class Photo2DocApp(App):
         if self.is_busy or not (0 <= idx < len(self.items)):
             return
         self.items.pop(idx)
-        self._refresh_photos_ui()
+        self._apply_photos_ui()
         self.set_status(f"Осталось фото: {len(self.items)}")
 
     @mainthread
@@ -843,7 +895,7 @@ class Photo2DocApp(App):
             return
         self.items.clear()
         self._hide_open_button()
-        self._refresh_photos_ui()
+        self._apply_photos_ui()
         self.set_status("Список фото очищен.")
 
     # ---------- Камера и Галерея ----------
@@ -970,18 +1022,16 @@ class Photo2DocApp(App):
         if self.is_busy:
             return
         self.selected_format = fmt_key
-        self._refresh_format_ui()
+        self._apply_format_ui()
 
-    @mainthread
-    def _refresh_format_ui(self):
+    def _apply_format_ui(self):
         for key, card in self.format_cards.items():
             card.set_active(key == self.selected_format)
         meta = FORMAT_META[self.selected_format]
         self.btn_convert.set_text(meta["button"])
         self.btn_convert.set_base_color(meta["accent"])
 
-    @mainthread
-    def _refresh_photos_ui(self):
+    def _apply_photos_ui(self):
         count = len(self.items)
         self.photos_title.text = f"1. Фотографии ({count})"
         self.btn_clear.disabled = self.is_busy or count == 0
@@ -1134,4 +1184,14 @@ class Photo2DocApp(App):
 
 
 if __name__ == "__main__":
-    Photo2DocApp().run()
+    try:
+        Photo2DocApp().run()
+    except Exception:
+        err_text = traceback.format_exc()
+        save_crash_log(err_text)
+
+        class CrashApp(App):
+            def build(self):
+                return build_error_widget(err_text)
+
+        CrashApp().run()
