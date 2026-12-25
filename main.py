@@ -1,4 +1,5 @@
 import io
+import json
 import os
 import threading
 import traceback
@@ -15,6 +16,7 @@ from kivy.uix.behaviors import ButtonBehavior
 from kivy.uix.boxlayout import BoxLayout
 from kivy.uix.filechooser import FileChooserIconView
 from kivy.uix.floatlayout import FloatLayout
+from kivy.uix.gridlayout import GridLayout
 from kivy.uix.image import Image as KivyImage
 from kivy.uix.label import Label
 from kivy.uix.popup import Popup
@@ -30,10 +32,6 @@ BACKEND_URL = "https://photo2dock-dima86.mia0.amvera.dev"
 REQ_PICK_IMAGES = 1001
 REQ_CAPTURE_CAMERA = 1002
 
-A4_PORTRAIT_PX = (1240, 1754)   # 210x297 мм при 150 DPI
-A4_LANDSCAPE_PX = (1754, 1240)
-A4_MARGIN_PX = 48
-
 MIME_MAP = {
     "pdf": "application/pdf",
     "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
@@ -43,7 +41,7 @@ MIME_MAP = {
 FORMAT_META = {
     "pdf": {
         "title": "PDF",
-        "subtitle": "Офлайн A4",
+        "subtitle": "Офлайн",
         "button": "Создать PDF",
         "accent": (0.14, 0.72, 0.50, 1),
     },
@@ -61,6 +59,55 @@ FORMAT_META = {
     },
 }
 
+FONTS = [
+    "Times New Roman",
+    "Arial",
+    "Calibri",
+    "Verdana",
+    "Georgia",
+    "Courier New",
+]
+LINE_SPACINGS = [1.0, 1.15, 1.5, 2.0]
+ALIGN_ITEMS = [
+    ("left", "Лево"),
+    ("justify", "Ширина"),
+    ("center", "Центр"),
+    ("right", "Право"),
+]
+ORIENT_ITEMS = [
+    ("portrait", "Книжная"),
+    ("landscape", "Альбомная"),
+]
+PAPER_ITEMS = [
+    ("A4", "A4"),
+    ("Letter", "Letter"),
+]
+MARGIN_PRESETS = [
+    ("Стандарт РФ", (2.0, 2.0, 3.0, 1.5)),
+    ("Узкие", (1.0, 1.0, 1.0, 1.0)),
+    ("Широкие", (2.5, 2.5, 3.0, 3.0)),
+]
+
+DEFAULT_OPTIONS = {
+    "font_name": "Times New Roman",
+    "font_size": 12,
+    "line_spacing": 1.15,
+    "align": "left",
+    "first_line_indent": 0.0,
+    "space_after": 6,
+    "margin_top": 2.0,
+    "margin_bottom": 2.0,
+    "margin_left": 3.0,
+    "margin_right": 1.5,
+    "orientation": "portrait",
+    "paper_size": "A4",
+    "page_numbers": True,
+    "table_borders": True,
+    "table_header": True,
+    "wrap_text": True,
+    "zebra_rows": False,
+}
+
 # Цвета темы
 BG_DARK = (0.055, 0.070, 0.098, 1)
 CARD_BG = (0.098, 0.122, 0.165, 1)
@@ -70,6 +117,7 @@ TEXT_PRIMARY = (0.95, 0.96, 0.98, 1)
 TEXT_MUTED = (0.58, 0.64, 0.74, 1)
 BTN_PRIMARY = (0.24, 0.51, 0.96, 1)
 BTN_PRIMARY_DIM = (0.18, 0.22, 0.30, 1)
+ACCENT_TEAL = (0.14, 0.72, 0.50, 1)
 DANGER = (0.90, 0.28, 0.30, 1)
 
 IMAGE_FILTERS = [
@@ -122,6 +170,26 @@ def resolve_backend_url() -> str:
     return url
 
 
+def _fmt_num(val: float) -> str:
+    return f"{val:g}"
+
+
+def format_summary(opts: dict, fmt: str) -> str:
+    margins = (
+        f"{_fmt_num(opts['margin_top'])}/{_fmt_num(opts['margin_bottom'])}/"
+        f"{_fmt_num(opts['margin_left'])}/{_fmt_num(opts['margin_right'])} см"
+    )
+    orient = "Альбом." if opts["orientation"] == "landscape" else "Книжн."
+    if fmt == "pdf":
+        return f"{opts['paper_size']} • {orient} • Поля {margins}"
+    if fmt == "xlsx":
+        return f"{opts['font_name']} • {opts['font_size']} pt • {opts['paper_size']} • {orient}"
+    return (
+        f"{opts['font_name']} • {opts['font_size']} pt • "
+        f"Инт. {opts['line_spacing']} • Поля {margins}"
+    )
+
+
 # ---------- Работа с изображениями ----------
 
 def load_rgb_image(path: str, max_side: int) -> PILImage.Image:
@@ -142,7 +210,6 @@ def load_rgb_image(path: str, max_side: int) -> PILImage.Image:
 
 
 def enhance_document_scan(img: PILImage.Image) -> PILImage.Image:
-    """Убирает серый фон/тени и повышает резкость текста (чистый Pillow, без OpenCV)."""
     gray = img.convert("L")
     small = gray.copy()
     small.thumbnail((160, 160))
@@ -154,7 +221,6 @@ def enhance_document_scan(img: PILImage.Image) -> PILImage.Image:
     )
     bg = small.resize(gray.size, resample)
 
-    # Таблица нормализации: делим пиксель на яркость локального фона и выбеливаем светлый шум
     lut = []
     for b in range(256):
         denom = max(32, b)
@@ -187,21 +253,37 @@ def enhance_document_scan(img: PILImage.Image) -> PILImage.Image:
     return result
 
 
-def make_a4_pdf_page(path: str, apply_scan_filter: bool = True) -> PILImage.Image:
-    """Готовит ровную белую страницу A4 с полями и (по желанию) скан-фильтром."""
+def cm_to_px_150dpi(cm: float) -> int:
+    return max(0, int(round(cm * 150.0 / 2.54)))
+
+
+def make_pdf_page(
+    path: str, opts: dict, apply_scan_filter: bool = True
+) -> PILImage.Image:
+    """Готовит страницу A4/Letter с выбранными полями, ориентацией и скан-фильтром."""
     src = load_rgb_image(path, max_side=1800)
     try:
-        is_landscape = src.width > src.height
-        page_w, page_h = A4_LANDSCAPE_PX if is_landscape else A4_PORTRAIT_PX
-        inner_w = page_w - 2 * A4_MARGIN_PX
-        inner_h = page_h - 2 * A4_MARGIN_PX
+        base_w, base_h = (
+            (1240, 1754) if opts["paper_size"] == "A4" else (1275, 1650)
+        )
+        if opts["orientation"] == "landscape":
+            page_w, page_h = base_h, base_w
+        else:
+            page_w, page_h = base_w, base_h
+
+        m_top = cm_to_px_150dpi(opts["margin_top"])
+        m_bot = cm_to_px_150dpi(opts["margin_bottom"])
+        m_left = cm_to_px_150dpi(opts["margin_left"])
+        m_right = cm_to_px_150dpi(opts["margin_right"])
+
+        inner_w = max(200, page_w - m_left - m_right)
+        inner_h = max(200, page_h - m_top - m_bot)
 
         resample = (
             PILImage.Resampling.LANCZOS
             if hasattr(PILImage, "Resampling")
             else PILImage.LANCZOS
         )
-        # Масштабируем до рабочего размера страницы (быстрее для фильтра и аккуратнее на A4)
         scale = min(inner_w / src.width, inner_h / src.height)
         new_w = max(1, int(src.width * scale))
         new_h = max(1, int(src.height * scale))
@@ -214,8 +296,8 @@ def make_a4_pdf_page(path: str, apply_scan_filter: bool = True) -> PILImage.Imag
             processed = fitted
 
         page = PILImage.new("RGB", (page_w, page_h), (255, 255, 255))
-        offset_x = (page_w - processed.width) // 2
-        offset_y = (page_h - processed.height) // 2
+        offset_x = m_left + (inner_w - processed.width) // 2
+        offset_y = m_top + (inner_h - processed.height) // 2
         page.paste(processed, (offset_x, offset_y))
         processed.close()
         return page
@@ -254,7 +336,6 @@ def make_android_chooser(intent, title_text: str):
 
 
 def save_output(data: bytes, filename: str, fmt: str, fallback_dir: str):
-    """Возвращает (отображаемый_путь, android_content_uri_или_None)."""
     mime = MIME_MAP.get(fmt, "application/octet-stream")
 
     if platform == "android":
@@ -349,8 +430,6 @@ def copy_uri_to_file(uri, cache_dir: str) -> str:
 # ---------- UI-компоненты ----------
 
 class RoundedBox(BoxLayout):
-    """Скруглённая карточка на двух вложенных RoundedRectangle (надёжно на всех версиях Kivy)."""
-
     def __init__(
         self,
         bg_color=CARD_BG,
@@ -400,8 +479,6 @@ class RoundedBox(BoxLayout):
 
 
 class PillButton(ButtonBehavior, RoundedBox):
-    """Скруглённая кнопка (имя не конфликтует со встроенным ActionButton из Kivy)."""
-
     def __init__(
         self,
         text="",
@@ -421,7 +498,7 @@ class PillButton(ButtonBehavior, RoundedBox):
             border_color=self._base_border,
             border_width=1.0,
             radius=radius,
-            padding=[dp(12), dp(8), dp(12), dp(8)],
+            padding=[dp(10), dp(6), dp(10), dp(6)],
             **kwargs,
         )
         self.label = Label(
@@ -458,9 +535,52 @@ class PillButton(ButtonBehavior, RoundedBox):
             self.label.color = self._base_text_color
 
 
-class CheckBadge(Widget):
-    """Векторная галочка в круге (два вложенных Ellipse + Line)."""
+class ChipButton(ButtonBehavior, RoundedBox):
+    def __init__(self, text, active=False, accent=BTN_PRIMARY, font_size=12.5, **kwargs):
+        self._accent = accent
+        super().__init__(
+            bg_color=CARD_INNER,
+            border_color=BORDER_SUBTLE,
+            border_width=1.0,
+            radius=10,
+            padding=[dp(8), dp(6), dp(8), dp(6)],
+            size_hint_y=None,
+            height=dp(38),
+            **kwargs,
+        )
+        self.label = Label(
+            text=text,
+            font_size=sp(font_size),
+            bold=active,
+            color=TEXT_PRIMARY,
+            halign="center",
+            valign="middle",
+        )
+        self.label.bind(size=self.label.setter("text_size"))
+        self.add_widget(self.label)
+        self.set_active(active)
 
+    def set_active(self, active: bool):
+        r, g, b, _ = self._accent
+        if active:
+            self.set_style(
+                bg_color=(r * 0.28 + 0.07, g * 0.28 + 0.07, b * 0.28 + 0.10, 1),
+                border_color=self._accent,
+                border_width=1.8,
+            )
+            self.label.bold = True
+            self.label.color = (1, 1, 1, 1)
+        else:
+            self.set_style(
+                bg_color=CARD_INNER,
+                border_color=BORDER_SUBTLE,
+                border_width=1.0,
+            )
+            self.label.bold = False
+            self.label.color = TEXT_MUTED
+
+
+class CheckBadge(Widget):
     def __init__(self, accent, active=False, **kwargs):
         super().__init__(size_hint=(None, None), size=(dp(22), dp(22)), **kwargs)
         self._accent = accent
@@ -501,8 +621,6 @@ class CheckBadge(Widget):
 
 
 class DeleteBadge(ButtonBehavior, Widget):
-    """Круглая кнопка удаления миниатюры с векторным крестиком."""
-
     def __init__(self, **kwargs):
         super().__init__(size_hint=(None, None), size=(dp(26), dp(26)), **kwargs)
         with self.canvas:
@@ -521,6 +639,137 @@ class DeleteBadge(ButtonBehavior, Widget):
         m = dp(8)
         self._l1.points = [x + m, y + m, x + w - m, y + h - m]
         self._l2.points = [x + m, y + h - m, x + w - m, y + m]
+
+
+class OptionToggle(ButtonBehavior, RoundedBox):
+    def __init__(self, text, active=False, accent=ACCENT_TEAL, on_toggle=None, **kwargs):
+        super().__init__(
+            orientation="horizontal",
+            bg_color=(0.08, 0.11, 0.15, 1),
+            border_color=BORDER_SUBTLE,
+            border_width=1.0,
+            radius=12,
+            padding=[dp(12), dp(8), dp(12), dp(8)],
+            spacing=dp(10),
+            size_hint_y=None,
+            height=dp(44),
+            **kwargs,
+        )
+        self._active = active
+        self._on_toggle = on_toggle
+
+        badge_wrap = BoxLayout(size_hint=(None, 1), width=dp(24))
+        self.badge = CheckBadge(accent=accent, active=active)
+        self.badge.pos_hint = {"center_y": 0.5}
+        badge_wrap.add_widget(self.badge)
+        self.add_widget(badge_wrap)
+
+        self.lbl = Label(
+            text=text,
+            font_size=sp(12.5),
+            color=TEXT_PRIMARY if active else TEXT_MUTED,
+            halign="left",
+            valign="middle",
+        )
+        self.lbl.bind(size=self.lbl.setter("text_size"))
+        self.add_widget(self.lbl)
+
+        self.bind(on_release=self._handle_press)
+
+    def set_value(self, active: bool):
+        self._active = active
+        self.badge.set_active(active)
+        self.lbl.color = TEXT_PRIMARY if active else TEXT_MUTED
+
+    def _handle_press(self, *_):
+        self.set_value(not self._active)
+        if self._on_toggle:
+            self._on_toggle(self._active)
+
+
+class StepperRow(BoxLayout):
+    """Удобная строка с кнопками - / значение / + для пальца."""
+
+    def __init__(self, title, value, step, lo, hi, unit, on_change, **kwargs):
+        super().__init__(
+            orientation="horizontal",
+            spacing=dp(8),
+            size_hint_y=None,
+            height=dp(40),
+            **kwargs,
+        )
+        self._value = value
+        self._step = step
+        self._lo = lo
+        self._hi = hi
+        self._unit = unit
+        self._on_change = on_change
+
+        lbl = Label(
+            text=title,
+            font_size=sp(13),
+            color=TEXT_PRIMARY,
+            halign="left",
+            valign="middle",
+        )
+        lbl.bind(size=lbl.setter("text_size"))
+        self.add_widget(lbl)
+
+        btn_minus = PillButton(
+            "-",
+            bg_color=CARD_INNER,
+            border_color=BORDER_SUBTLE,
+            font_size=18,
+            radius=10,
+            size_hint=(None, 1),
+            width=dp(42),
+        )
+        btn_minus.bind(on_release=lambda *_: self._delta(-self._step))
+        self.add_widget(btn_minus)
+
+        self.val_lbl = Label(
+            text=self._fmt(),
+            font_size=sp(13),
+            bold=True,
+            color=TEXT_PRIMARY,
+            halign="center",
+            valign="middle",
+            size_hint=(None, 1),
+            width=dp(74),
+        )
+        self.val_lbl.bind(size=self.val_lbl.setter("text_size"))
+        self.add_widget(self.val_lbl)
+
+        btn_plus = PillButton(
+            "+",
+            bg_color=CARD_INNER,
+            border_color=BORDER_SUBTLE,
+            font_size=18,
+            radius=10,
+            size_hint=(None, 1),
+            width=dp(42),
+        )
+        btn_plus.bind(on_release=lambda *_: self._delta(self._step))
+        self.add_widget(btn_plus)
+
+    def _fmt(self) -> str:
+        if isinstance(self._step, int):
+            return f"{int(round(self._value))} {self._unit}".strip()
+        return f"{self._value:g} {self._unit}".strip()
+
+    def set_value(self, value):
+        self._value = value
+        self.val_lbl.text = self._fmt()
+
+    def _delta(self, d):
+        new_val = round(self._value + d, 2)
+        new_val = max(self._lo, min(self._hi, new_val))
+        if isinstance(self._step, int):
+            new_val = int(round(new_val))
+        if new_val != self._value:
+            self._value = new_val
+            self.val_lbl.text = self._fmt()
+            self._on_change(new_val)
 
 
 class FormatCard(ButtonBehavior, RoundedBox):
@@ -592,48 +841,63 @@ class FormatCard(ButtonBehavior, RoundedBox):
             self.sub_lbl.color = TEXT_MUTED
 
 
-class ScanToggleRow(ButtonBehavior, RoundedBox):
-    """Переключатель скан-фильтра (выбеливание теней + резкость) для PDF."""
-
-    def __init__(self, on_toggle, active=True, **kwargs):
+class SettingsSummaryRow(ButtonBehavior, RoundedBox):
+    def __init__(self, on_open, **kwargs):
         super().__init__(
             orientation="horizontal",
             bg_color=(0.08, 0.11, 0.15, 1),
-            border_color=BORDER_SUBTLE,
+            border_color=(0.24, 0.30, 0.40, 1),
             border_width=1.0,
             radius=12,
-            padding=[dp(12), dp(8), dp(12), dp(8)],
+            padding=[dp(12), dp(10), dp(12), dp(10)],
             spacing=dp(10),
             size_hint_y=None,
-            height=dp(44),
+            height=dp(58),
             **kwargs,
         )
-        self._active = active
-        self._on_toggle = on_toggle
-
-        self.badge = CheckBadge(accent=FORMAT_META["pdf"]["accent"], active=active)
-        badge_wrap = BoxLayout(size_hint=(None, 1), width=dp(24))
-        badge_wrap.add_widget(self.badge)
-        self.badge.pos_hint = {"center_y": 0.5}
-        self.add_widget(badge_wrap)
-
-        self.lbl = Label(
-            text="Скан-фильтр: белый фон и чёткий текст",
-            font_size=sp(12.5),
-            color=TEXT_PRIMARY if active else TEXT_MUTED,
+        text_box = BoxLayout(orientation="vertical", spacing=dp(2))
+        title = Label(
+            text="Настройки форматирования",
+            font_size=sp(13.5),
+            bold=True,
+            color=TEXT_PRIMARY,
             halign="left",
             valign="middle",
+            size_hint_y=None,
+            height=dp(20),
         )
-        self.lbl.bind(size=self.lbl.setter("text_size"))
-        self.add_widget(self.lbl)
+        title.bind(size=title.setter("text_size"))
+        self.summary_lbl = Label(
+            text="",
+            font_size=sp(11.5),
+            color=TEXT_MUTED,
+            halign="left",
+            valign="middle",
+            size_hint_y=None,
+            height=dp(18),
+        )
+        self.summary_lbl.bind(size=self.summary_lbl.setter("text_size"))
+        text_box.add_widget(title)
+        text_box.add_widget(self.summary_lbl)
+        self.add_widget(text_box)
 
-        self.bind(on_release=self._handle_press)
+        hint = Label(
+            text="Изм. >",
+            font_size=sp(12.5),
+            bold=True,
+            color=(0.45, 0.68, 1.0, 1),
+            size_hint=(None, 1),
+            width=dp(52),
+            halign="right",
+            valign="middle",
+        )
+        hint.bind(size=hint.setter("text_size"))
+        self.add_widget(hint)
 
-    def _handle_press(self, *_):
-        self._active = not self._active
-        self.badge.set_active(self._active)
-        self.lbl.color = TEXT_PRIMARY if self._active else TEXT_MUTED
-        self._on_toggle(self._active)
+        self.bind(on_release=lambda *_: on_open())
+
+    def set_summary(self, text: str):
+        self.summary_lbl.text = text
 
 
 class ThumbCard(FloatLayout):
@@ -648,11 +912,7 @@ class ThumbCard(FloatLayout):
             size_hint=(1, 1),
             pos_hint={"x": 0, "y": 0},
         )
-        img = KivyImage(
-            source=thumb_path,
-            allow_stretch=True,
-            keep_ratio=True,
-        )
+        img = KivyImage(source=thumb_path, allow_stretch=True, keep_ratio=True)
         frame.add_widget(img)
         self.add_widget(frame)
 
@@ -674,6 +934,21 @@ class ThumbCard(FloatLayout):
         self.add_widget(del_btn)
 
 
+def _section_title(text: str) -> Label:
+    lbl = Label(
+        text=text,
+        font_size=sp(13.5),
+        bold=True,
+        color=(0.76, 0.84, 0.96, 1),
+        halign="left",
+        valign="middle",
+        size_hint_y=None,
+        height=dp(24),
+    )
+    lbl.bind(size=lbl.setter("text_size"))
+    return lbl
+
+
 # ---------- Основное приложение ----------
 
 class Photo2DocApp(App):
@@ -685,11 +960,36 @@ class Photo2DocApp(App):
             save_crash_log(err)
             return build_error_widget(err)
 
+    def _settings_path(self) -> str:
+        return os.path.join(self.user_data_dir, "format_settings.json")
+
+    def _load_format_options(self) -> dict:
+        opts = dict(DEFAULT_OPTIONS)
+        path = self._settings_path()
+        try:
+            if os.path.isfile(path):
+                with open(path, "r", encoding="utf-8") as f:
+                    saved = json.load(f)
+                if isinstance(saved, dict):
+                    opts.update({k: saved[k] for k in DEFAULT_OPTIONS if k in saved})
+        except Exception:
+            pass
+        return opts
+
+    def _save_format_options(self):
+        try:
+            os.makedirs(self.user_data_dir, exist_ok=True)
+            with open(self._settings_path(), "w", encoding="utf-8") as f:
+                json.dump(self.fmt_options, f, ensure_ascii=False, indent=2)
+        except Exception:
+            pass
+
     def _build_ui(self):
         self.title = "Photo2Doc"
         self.items: list[dict] = []
         self.selected_format = "pdf"
         self.scan_filter_enabled = True
+        self.fmt_options = self._load_format_options()
         self.is_busy = False
         self.last_saved_uri = None
         self.last_saved_fmt = None
@@ -712,10 +1012,8 @@ class Photo2DocApp(App):
         root.bind(minimum_height=root.setter("height"))
         scroll.add_widget(root)
 
-        # 1. Заголовок (автовысота подзаголовка — ничего не обрезается)
-        header = BoxLayout(
-            orientation="vertical", size_hint_y=None, spacing=dp(4)
-        )
+        # 1. Заголовок
+        header = BoxLayout(orientation="vertical", size_hint_y=None, spacing=dp(4))
         header.bind(minimum_height=header.setter("height"))
 
         title_lbl = Label(
@@ -787,7 +1085,6 @@ class Photo2DocApp(App):
         photos_header.add_widget(self.btn_clear)
         photos_card.add_widget(photos_header)
 
-        # Зона превью
         self.preview_container = BoxLayout(
             orientation="vertical", size_hint_y=None, height=dp(156)
         )
@@ -823,7 +1120,6 @@ class Photo2DocApp(App):
         self.preview_container.add_widget(self.empty_box)
         photos_card.add_widget(self.preview_container)
 
-        # Кнопки Камера / Галерея
         src_row = BoxLayout(
             orientation="horizontal", spacing=dp(10), size_hint_y=None, height=dp(50)
         )
@@ -849,7 +1145,7 @@ class Photo2DocApp(App):
         photos_card.add_widget(src_row)
         root.add_widget(photos_card)
 
-        # 3. Карточка выбора формата
+        # 3. Карточка формата и настроек
         self.fmt_card = RoundedBox(
             orientation="vertical",
             padding=dp(14),
@@ -881,8 +1177,14 @@ class Photo2DocApp(App):
             fmt_row.add_widget(card)
         self.fmt_card.add_widget(fmt_row)
 
-        self.scan_toggle = ScanToggleRow(
-            on_toggle=self._set_scan_filter, active=self.scan_filter_enabled
+        self.settings_row = SettingsSummaryRow(on_open=self.open_formatting_popup)
+        self.fmt_card.add_widget(self.settings_row)
+
+        self.scan_toggle = OptionToggle(
+            text="Скан-фильтр PDF: белый фон и чёткий текст",
+            active=self.scan_filter_enabled,
+            accent=FORMAT_META["pdf"]["accent"],
+            on_toggle=self._set_scan_filter,
         )
         root.add_widget(self.fmt_card)
 
@@ -938,6 +1240,268 @@ class Photo2DocApp(App):
         self._apply_format_ui()
         self._apply_photos_ui()
         return scroll
+
+    # ---------- Окно настроек форматирования ----------
+
+    def open_formatting_popup(self):
+        if self.is_busy:
+            return
+        draft = dict(self.fmt_options)
+
+        outer = BoxLayout(orientation="vertical", spacing=dp(10), padding=dp(10))
+        sv = ScrollView(do_scroll_x=False, bar_width=dp(3))
+        body = BoxLayout(
+            orientation="vertical",
+            spacing=dp(12),
+            padding=[dp(2), dp(2), dp(4), dp(8)],
+            size_hint_y=None,
+        )
+        body.bind(minimum_height=body.setter("height"))
+        sv.add_widget(body)
+        outer.add_widget(sv)
+
+        # Шрифт
+        body.add_widget(_section_title("Шрифт (Word / Excel)"))
+        font_grid = GridLayout(cols=2, spacing=dp(8), size_hint_y=None, height=dp(130))
+        font_chips = {}
+
+        def set_font(name):
+            draft["font_name"] = name
+            for k, c in font_chips.items():
+                c.set_active(k == name)
+
+        for name in FONTS:
+            chip = ChipButton(name, active=(draft["font_name"] == name), font_size=12)
+            chip.bind(on_release=lambda *_, n=name: set_font(n))
+            font_chips[name] = chip
+            font_grid.add_widget(chip)
+        body.add_widget(font_grid)
+
+        # Размер шрифта
+        step_font_size = StepperRow(
+            "Размер шрифта", draft["font_size"], 1, 8, 28, "pt",
+            on_change=lambda v: draft.__setitem__("font_size", v),
+        )
+        body.add_widget(step_font_size)
+
+        # Межстрочный интервал
+        body.add_widget(_section_title("Межстрочный интервал (Word)"))
+        ls_row = BoxLayout(
+            orientation="horizontal", spacing=dp(8), size_hint_y=None, height=dp(38)
+        )
+        ls_chips = {}
+
+        def set_ls(val):
+            draft["line_spacing"] = val
+            for k, c in ls_chips.items():
+                c.set_active(k == val)
+
+        for val in LINE_SPACINGS:
+            chip = ChipButton(str(val), active=(draft["line_spacing"] == val))
+            chip.bind(on_release=lambda *_, v=val: set_ls(v))
+            ls_chips[val] = chip
+            ls_row.add_widget(chip)
+        body.add_widget(ls_row)
+
+        # Выравнивание
+        body.add_widget(_section_title("Выравнивание текста"))
+        align_row = BoxLayout(
+            orientation="horizontal", spacing=dp(6), size_hint_y=None, height=dp(38)
+        )
+        align_chips = {}
+
+        def set_align(val):
+            draft["align"] = val
+            for k, c in align_chips.items():
+                c.set_active(k == val)
+
+        for key, label in ALIGN_ITEMS:
+            chip = ChipButton(label, active=(draft["align"] == key), font_size=11.5)
+            chip.bind(on_release=lambda *_, k=key: set_align(k))
+            align_chips[key] = chip
+            align_row.add_widget(chip)
+        body.add_widget(align_row)
+
+        # Абзац (Word)
+        body.add_widget(_section_title("Абзац (Word)"))
+        step_indent = StepperRow(
+            "Красная строка", draft["first_line_indent"], 0.25, 0.0, 3.0, "см",
+            on_change=lambda v: draft.__setitem__("first_line_indent", v),
+        )
+        step_space = StepperRow(
+            "Интервал после", draft["space_after"], 2, 0, 18, "pt",
+            on_change=lambda v: draft.__setitem__("space_after", v),
+        )
+        body.add_widget(step_indent)
+        body.add_widget(step_space)
+
+        # Поля страницы
+        body.add_widget(_section_title("Поля страницы (см)"))
+        preset_row = BoxLayout(
+            orientation="horizontal", spacing=dp(6), size_hint_y=None, height=dp(38)
+        )
+        step_m_top = StepperRow(
+            "Верхнее", draft["margin_top"], 0.5, 0.5, 5.0, "см",
+            on_change=lambda v: draft.__setitem__("margin_top", v),
+        )
+        step_m_bot = StepperRow(
+            "Нижнее", draft["margin_bottom"], 0.5, 0.5, 5.0, "см",
+            on_change=lambda v: draft.__setitem__("margin_bottom", v),
+        )
+        step_m_left = StepperRow(
+            "Левое", draft["margin_left"], 0.5, 0.5, 5.0, "см",
+            on_change=lambda v: draft.__setitem__("margin_left", v),
+        )
+        step_m_right = StepperRow(
+            "Правое", draft["margin_right"], 0.5, 0.5, 5.0, "см",
+            on_change=lambda v: draft.__setitem__("margin_right", v),
+        )
+
+        def apply_margin_preset(vals):
+            t, b, l, r = vals
+            draft["margin_top"] = t
+            draft["margin_bottom"] = b
+            draft["margin_left"] = l
+            draft["margin_right"] = r
+            step_m_top.set_value(t)
+            step_m_bot.set_value(b)
+            step_m_left.set_value(l)
+            step_m_right.set_value(r)
+
+        for label, vals in MARGIN_PRESETS:
+            chip = ChipButton(label, active=False, font_size=11.5)
+            chip.bind(on_release=lambda *_, v=vals: apply_margin_preset(v))
+            preset_row.add_widget(chip)
+        body.add_widget(preset_row)
+        body.add_widget(step_m_top)
+        body.add_widget(step_m_bot)
+        body.add_widget(step_m_left)
+        body.add_widget(step_m_right)
+
+        # Лист и ориентация
+        body.add_widget(_section_title("Лист и ориентация"))
+        sheet_row = BoxLayout(
+            orientation="horizontal", spacing=dp(8), size_hint_y=None, height=dp(38)
+        )
+        orient_chips = {}
+        paper_chips = {}
+
+        def set_orient(val):
+            draft["orientation"] = val
+            for k, c in orient_chips.items():
+                c.set_active(k == val)
+
+        def set_paper(val):
+            draft["paper_size"] = val
+            for k, c in paper_chips.items():
+                c.set_active(k == val)
+
+        for key, label in ORIENT_ITEMS:
+            chip = ChipButton(label, active=(draft["orientation"] == key), font_size=11.5)
+            chip.bind(on_release=lambda *_, k=key: set_orient(k))
+            orient_chips[key] = chip
+            sheet_row.add_widget(chip)
+        for key, label in PAPER_ITEMS:
+            chip = ChipButton(label, active=(draft["paper_size"] == key), font_size=11.5)
+            chip.bind(on_release=lambda *_, k=key: set_paper(k))
+            paper_chips[key] = chip
+            sheet_row.add_widget(chip)
+        body.add_widget(sheet_row)
+
+        # Переключатели Word & Excel
+        body.add_widget(_section_title("Дополнительно"))
+        tog_pages = OptionToggle(
+            "Нумерация страниц (Word)",
+            active=draft["page_numbers"],
+            accent=FORMAT_META["docx"]["accent"],
+            on_toggle=lambda v: draft.__setitem__("page_numbers", v),
+        )
+        tog_borders = OptionToggle(
+            "Границы таблицы (Excel)",
+            active=draft["table_borders"],
+            accent=FORMAT_META["xlsx"]["accent"],
+            on_toggle=lambda v: draft.__setitem__("table_borders", v),
+        )
+        tog_header = OptionToggle(
+            "Жирная шапка и фильтр (Excel)",
+            active=draft["table_header"],
+            accent=FORMAT_META["xlsx"]["accent"],
+            on_toggle=lambda v: draft.__setitem__("table_header", v),
+        )
+        tog_wrap = OptionToggle(
+            "Перенос текста в ячейках (Excel)",
+            active=draft["wrap_text"],
+            accent=FORMAT_META["xlsx"]["accent"],
+            on_toggle=lambda v: draft.__setitem__("wrap_text", v),
+        )
+        tog_zebra = OptionToggle(
+            "Чередовать цвет строк (Excel)",
+            active=draft["zebra_rows"],
+            accent=FORMAT_META["xlsx"]["accent"],
+            on_toggle=lambda v: draft.__setitem__("zebra_rows", v),
+        )
+        for t in (tog_pages, tog_borders, tog_header, tog_wrap, tog_zebra):
+            body.add_widget(t)
+
+        # Нижние кнопки
+        btn_row = BoxLayout(
+            orientation="horizontal", spacing=dp(10), size_hint_y=None, height=dp(48)
+        )
+        btn_reset = PillButton(
+            "Сброс",
+            bg_color=CARD_INNER,
+            border_color=BORDER_SUBTLE,
+            text_color=TEXT_MUTED,
+            font_size=14,
+            radius=12,
+            size_hint_x=0.38,
+        )
+        btn_save = PillButton(
+            "Применить",
+            bg_color=BTN_PRIMARY,
+            font_size=15,
+            radius=12,
+            size_hint_x=0.62,
+        )
+        btn_row.add_widget(btn_reset)
+        btn_row.add_widget(btn_save)
+        outer.add_widget(btn_row)
+
+        popup = Popup(
+            title="Форматирование документа",
+            content=outer,
+            size_hint=(0.95, 0.90),
+            background_color=BG_DARK,
+        )
+
+        def do_reset(*_):
+            draft.clear()
+            draft.update(DEFAULT_OPTIONS)
+            set_font(draft["font_name"])
+            step_font_size.set_value(draft["font_size"])
+            set_ls(draft["line_spacing"])
+            set_align(draft["align"])
+            step_indent.set_value(draft["first_line_indent"])
+            step_space.set_value(draft["space_after"])
+            apply_margin_preset((2.0, 2.0, 3.0, 1.5))
+            set_orient(draft["orientation"])
+            set_paper(draft["paper_size"])
+            tog_pages.set_value(draft["page_numbers"])
+            tog_borders.set_value(draft["table_borders"])
+            tog_header.set_value(draft["table_header"])
+            tog_wrap.set_value(draft["wrap_text"])
+            tog_zebra.set_value(draft["zebra_rows"])
+
+        def do_save(*_):
+            self.fmt_options = dict(draft)
+            self._save_format_options()
+            self._apply_format_ui()
+            popup.dismiss()
+            self.set_status("Настройки форматирования сохранены.")
+
+        btn_reset.bind(on_release=do_reset)
+        btn_save.bind(on_release=do_save)
+        popup.open()
 
     # ---------- Android activity ----------
 
@@ -1193,6 +1757,9 @@ class Photo2DocApp(App):
         meta = FORMAT_META[self.selected_format]
         self.btn_convert.set_text(meta["button"])
         self.btn_convert.set_base_color(meta["accent"])
+        self.settings_row.set_summary(
+            format_summary(self.fmt_options, self.selected_format)
+        )
 
         if self.selected_format == "pdf":
             if self.scan_toggle.parent is None:
@@ -1224,6 +1791,7 @@ class Photo2DocApp(App):
         self.btn_gallery.disabled = busy
         self.btn_clear.disabled = busy or not self.items
         self.btn_convert.disabled = busy or not self.items
+        self.settings_row.disabled = busy
         self.scan_toggle.disabled = busy
         for card in self.format_cards.values():
             card.disabled = busy
@@ -1267,23 +1835,28 @@ class Photo2DocApp(App):
         fmt = self.selected_format
         files = [item["path"] for item in self.items]
         fallback_dir = self.user_data_dir
+        opts = dict(self.fmt_options)
 
         self._hide_open_button()
         if fmt == "pdf":
-            self._run_pdf(files, fallback_dir, self.scan_filter_enabled)
+            self._run_pdf(files, fallback_dir, opts, self.scan_filter_enabled)
         else:
-            self._run_server(fmt, files, fallback_dir)
+            self._run_server(fmt, files, fallback_dir, opts)
 
-    def _run_pdf(self, files: list[str], fallback_dir: str, scan_filter: bool):
+    def _run_pdf(
+        self, files: list[str], fallback_dir: str, opts: dict, scan_filter: bool
+    ):
         self.set_busy(True)
-        mode_txt = " (скан A4)" if scan_filter else " (оригинал A4)"
-        self.set_status(f"Собираю PDF из {len(files)} фото{mode_txt}...")
+        mode_txt = " (скан)" if scan_filter else " (оригинал)"
+        self.set_status(
+            f"Собираю PDF {opts['paper_size']} из {len(files)} фото{mode_txt}..."
+        )
 
         def task():
             pages: list[PILImage.Image] = []
             try:
                 pages = [
-                    make_a4_pdf_page(p, apply_scan_filter=scan_filter) for p in files
+                    make_pdf_page(p, opts, apply_scan_filter=scan_filter) for p in files
                 ]
                 buf = io.BytesIO()
                 pages[0].save(
@@ -1306,7 +1879,7 @@ class Photo2DocApp(App):
 
         threading.Thread(target=task, daemon=True).start()
 
-    def _run_server(self, fmt: str, files: list[str], fallback_dir: str):
+    def _run_server(self, fmt: str, files: list[str], fallback_dir: str, opts: dict):
         if "ВАШ-ПРОЕКТ" in BACKEND_URL or not BACKEND_URL.startswith(
             ("http://", "https://")
         ):
@@ -1325,7 +1898,10 @@ class Photo2DocApp(App):
                 ]
                 with requests.post(
                     url,
-                    data={"fmt": fmt},
+                    data={
+                        "fmt": fmt,
+                        "options": json.dumps(opts, ensure_ascii=False),
+                    },
                     files=payload,
                     timeout=(10, 120),
                 ) as resp:
