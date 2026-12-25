@@ -16,7 +16,7 @@ from kivy.utils import platform
 from PIL import Image, ImageOps
 
 # Замени на реальный адрес своего сервера!
-BACKEND_URL = "https://ВАШ-ПРОЕКТ.amvera.io/convert"
+BACKEND_URL = "https://photo2dock-dima86.mia0.amvera.dev"
 
 IMAGE_FILTERS = [
     "*.jpg", "*.JPG",
