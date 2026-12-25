@@ -297,7 +297,9 @@ class RoundedBox(BoxLayout):
         self._update_canvas()
 
 
-class ActionButton(ButtonBehavior, RoundedBox):
+class PillButton(ButtonBehavior, RoundedBox):
+    """Скруглённая кнопка (имя не конфликтует со встроенным ActionButton из Kivy)."""
+
     def __init__(
         self,
         text="",
@@ -615,7 +617,7 @@ class Photo2DocApp(App):
         self.photos_title.bind(size=self.photos_title.setter("text_size"))
         photos_header.add_widget(self.photos_title)
 
-        self.btn_clear = ActionButton(
+        self.btn_clear = PillButton(
             text="Очистить",
             bg_color=CARD_INNER,
             border_color=BORDER_SUBTLE,
@@ -670,7 +672,7 @@ class Photo2DocApp(App):
         src_row = BoxLayout(
             orientation="horizontal", spacing=dp(10), size_hint_y=None, height=dp(50)
         )
-        self.btn_camera = ActionButton(
+        self.btn_camera = PillButton(
             text="Камера",
             bg_color=(0.20, 0.48, 0.90, 1),
             font_size=15,
@@ -678,7 +680,7 @@ class Photo2DocApp(App):
         )
         self.btn_camera.bind(on_release=lambda *_: self.open_camera())
 
-        self.btn_gallery = ActionButton(
+        self.btn_gallery = PillButton(
             text="Галерея",
             bg_color=CARD_INNER,
             border_color=(0.30, 0.38, 0.50, 1),
@@ -726,7 +728,7 @@ class Photo2DocApp(App):
         root.add_widget(fmt_card)
 
         # 4. Главная кнопка запуска
-        self.btn_convert = ActionButton(
+        self.btn_convert = PillButton(
             text="Создать PDF",
             bg_color=FORMAT_META["pdf"]["accent"],
             font_size=16,
@@ -763,7 +765,7 @@ class Photo2DocApp(App):
         )
         self.status_card.add_widget(self.status_lbl)
 
-        self.btn_open_result = ActionButton(
+        self.btn_open_result = PillButton(
             text="Открыть готовый файл",
             bg_color=(0.18, 0.52, 0.90, 1),
             font_size=14,
@@ -976,8 +978,8 @@ class Photo2DocApp(App):
         row = BoxLayout(
             orientation="horizontal", spacing=dp(8), size_hint_y=None, height=dp(44)
         )
-        btn_cancel = ActionButton("Отмена", bg_color=CARD_INNER, radius=10)
-        btn_ok = ActionButton("Добавить", bg_color=BTN_PRIMARY, radius=10)
+        btn_cancel = PillButton("Отмена", bg_color=CARD_INNER, radius=10)
+        btn_ok = PillButton("Добавить", bg_color=BTN_PRIMARY, radius=10)
         row.add_widget(btn_cancel)
         row.add_widget(btn_ok)
         box.add_widget(chooser)
