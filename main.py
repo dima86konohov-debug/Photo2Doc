@@ -4,6 +4,7 @@ import os
 import threading
 import traceback
 import uuid
+import webbrowser
 from datetime import datetime
 
 import requests
@@ -21,12 +22,14 @@ from kivy.uix.image import Image as KivyImage
 from kivy.uix.label import Label
 from kivy.uix.popup import Popup
 from kivy.uix.scrollview import ScrollView
+from kivy.uix.textinput import TextInput
 from kivy.uix.widget import Widget
 from kivy.utils import platform
 from PIL import Image as PILImage
 from PIL import ImageFilter, ImageOps
 
-BACKEND_URL = "https://photo2dock-dima86.mia0.amvera.dev/convert"
+API_BASE_URL = "https://photo2dock-dima86.mia0.amvera.dev"
+TG_BOT_USERNAME = "phototodoc_bot"
 
 REQ_PICK_IMAGES = 1001
 REQ_CAPTURE_CAMERA = 1002
@@ -40,7 +43,7 @@ MIME_MAP = {
 FORMAT_META = {
     "pdf": {
         "title": "PDF",
-        "subtitle": "Офлайн",
+        "subtitle": "Бесплатно",
         "button": "Создать PDF",
         "accent": (0.14, 0.72, 0.50, 1),
     },
@@ -129,6 +132,32 @@ IMAGE_FILTERS = [
 Window.clearcolor = BG_DARK
 
 
+def api_url(path: str) -> str:
+    return f"{API_BASE_URL.rstrip('/')}/{path.lstrip('/')}"
+
+
+def open_external_url(url: str):
+    if platform == "android":
+        try:
+            from jnius import autoclass, cast
+
+            PythonActivity = autoclass("org.kivy.android.PythonActivity")
+            Intent = autoclass("android.content.Intent")
+            Uri = autoclass("android.net.Uri")
+            JavaString = autoclass("java.lang.String")
+
+            activity = cast("android.app.Activity", PythonActivity.mActivity)
+            intent = Intent(Intent.ACTION_VIEW, Uri.parse(JavaString(url)))
+            activity.startActivity(intent)
+            return
+        except Exception:
+            pass
+    try:
+        webbrowser.open(url)
+    except Exception:
+        pass
+
+
 def save_crash_log(err_text: str):
     try:
         with open(
@@ -162,13 +191,6 @@ def build_error_widget(err_text: str) -> ScrollView:
     return sv
 
 
-def resolve_backend_url() -> str:
-    url = BACKEND_URL.strip().rstrip("/")
-    if not url.endswith("/convert"):
-        url += "/convert"
-    return url
-
-
 def _fmt_num(val: float) -> str:
     return f"{val:g}"
 
@@ -187,6 +209,16 @@ def format_summary(opts: dict, fmt: str) -> str:
         f"{opts['font_name']} • {opts['font_size']} pt • "
         f"Инт. {opts['line_spacing']} • Поля {margins}"
     )
+
+
+def _extract_error_detail(resp: requests.Response) -> str:
+    try:
+        data = resp.json()
+        if isinstance(data, dict) and data.get("detail"):
+            return str(data["detail"])
+    except Exception:
+        pass
+    return (resp.text or "")[:180]
 
 
 # ---------- Работа с изображениями ----------
@@ -511,9 +543,9 @@ class PillButton(ButtonBehavior, RoundedBox):
         self.add_widget(self.label)
         self.bind(disabled=self._refresh_visual, state=self._refresh_visual)
 
-    def set_base_color(self, color):
+    def set_base_color(self, color, border_color=None):
         self._base_bg = color
-        self._base_border = color
+        self._base_border = border_color if border_color is not None else color
         self._refresh_visual()
 
     def set_text(self, text: str):
@@ -645,8 +677,6 @@ class DeleteBadge(ButtonBehavior, Widget):
 
 
 class OptionToggle(ButtonBehavior, RoundedBox):
-    """Переключатель с автовысотой, опциональным подзаголовком и подсветкой активного состояния."""
-
     def __init__(
         self,
         text,
@@ -921,8 +951,6 @@ class FormatCard(ButtonBehavior, RoundedBox):
 
 
 class SettingsSummaryRow(ButtonBehavior, RoundedBox):
-    """Автоматически подстраивает высоту под 1 или 2 строки текста — ничего не обрезается."""
-
     def __init__(self, on_open, **kwargs):
         super().__init__(
             orientation="horizontal",
@@ -1066,6 +1094,40 @@ class Photo2DocApp(App):
     def _settings_path(self) -> str:
         return os.path.join(self.user_data_dir, "format_settings.json")
 
+    def _auth_path(self) -> str:
+        return os.path.join(self.user_data_dir, "auth.json")
+
+    def _load_auth(self):
+        try:
+            p = self._auth_path()
+            if os.path.isfile(p):
+                with open(p, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                if isinstance(data, dict) and data.get("token"):
+                    return str(data["token"]), data.get("user")
+        except Exception:
+            pass
+        return "", None
+
+    def _save_auth(self, token: str, user: dict):
+        try:
+            os.makedirs(self.user_data_dir, exist_ok=True)
+            with open(self._auth_path(), "w", encoding="utf-8") as f:
+                json.dump({"token": token, "user": user}, f, ensure_ascii=False)
+        except Exception:
+            pass
+
+    def _clear_auth_local(self):
+        self.auth_token = ""
+        self.auth_user = None
+        try:
+            p = self._auth_path()
+            if os.path.exists(p):
+                os.remove(p)
+        except OSError:
+            pass
+        self._apply_auth_pill()
+
     def _load_prefs(self):
         opts = dict(DEFAULT_OPTIONS)
         handwriting = False
@@ -1107,11 +1169,13 @@ class Photo2DocApp(App):
         self.fmt_options, self.handwriting_enabled, self.scan_filter_enabled = (
             self._load_prefs()
         )
+        self.auth_token, self.auth_user = self._load_auth()
         self.is_busy = False
         self.last_saved_uri = None
         self.last_saved_fmt = None
         self._pending_camera_uri = None
         self._activity_bound = False
+        self._active_auth_popup = None
 
         self.cache_dir = os.path.join(self.user_data_dir, "cache")
         self.thumb_dir = os.path.join(self.user_data_dir, "thumbs")
@@ -1129,10 +1193,13 @@ class Photo2DocApp(App):
         root.bind(minimum_height=root.setter("height"))
         scroll.add_widget(root)
 
-        # 1. Заголовок
+        # 1. Заголовок + кнопка аккаунта/баланса
         header = BoxLayout(orientation="vertical", size_hint_y=None, spacing=dp(4))
         header.bind(minimum_height=header.setter("height"))
 
+        top_row = BoxLayout(
+            orientation="horizontal", size_hint_y=None, height=dp(38), spacing=dp(8)
+        )
         title_lbl = Label(
             text="Photo2Doc",
             font_size=sp(24),
@@ -1140,10 +1207,23 @@ class Photo2DocApp(App):
             color=TEXT_PRIMARY,
             halign="left",
             valign="middle",
-            size_hint_y=None,
-            height=dp(32),
         )
         title_lbl.bind(size=title_lbl.setter("text_size"))
+        top_row.add_widget(title_lbl)
+
+        self.btn_auth = PillButton(
+            text="Войти",
+            bg_color=CARD_INNER,
+            border_color=BTN_PRIMARY,
+            font_size=13,
+            radius=18,
+            size_hint=(None, None),
+            size=(dp(100), dp(34)),
+            pos_hint={"center_y": 0.5},
+        )
+        self.btn_auth.bind(on_release=lambda *_: self.on_auth_pill_press())
+        top_row.add_widget(self.btn_auth)
+        header.add_widget(top_row)
 
         subtitle_lbl = Label(
             text="Сфотографируй или выбери документы, затем формат",
@@ -1160,7 +1240,6 @@ class Photo2DocApp(App):
                 inst, "height", max(dp(22), val[1] + dp(4))
             ),
         )
-        header.add_widget(title_lbl)
         header.add_widget(subtitle_lbl)
         root.add_widget(header)
 
@@ -1297,7 +1376,6 @@ class Photo2DocApp(App):
         self.settings_row = SettingsSummaryRow(on_open=self.open_formatting_popup)
         self.fmt_card.add_widget(self.settings_row)
 
-        # Контекстные переключатели под «Настройками форматирования»
         self.scan_toggle = OptionToggle(
             text="Скан-фильтр PDF: белый фон и чёткость",
             active=self.scan_filter_enabled,
@@ -1306,7 +1384,7 @@ class Photo2DocApp(App):
         )
         self.handwriting_toggle = OptionToggle(
             text="Рукописный текст",
-            subtitle="Фото 2000 px и точный разбор курсива",
+            subtitle="Фото 2000 px и точный разбор курсива • 2 кр./стр.",
             active=self.handwriting_enabled,
             accent=FORMAT_META["docx"]["accent"],
             highlight_border=True,
@@ -1363,9 +1441,375 @@ class Photo2DocApp(App):
         self.btn_open_result.bind(on_release=lambda *_: self.open_saved_file())
         root.add_widget(self.status_card)
 
+        self._apply_auth_pill()
         self._apply_format_ui()
         self._apply_photos_ui()
+
+        if self.auth_token:
+            threading.Thread(target=self._refresh_me_bg, daemon=True).start()
+
         return scroll
+
+    # ---------- Авторизация и баланс (Telegram-бот) ----------
+
+    @mainthread
+    def _apply_auth_pill(self):
+        if not self.auth_token or not self.auth_user:
+            self.btn_auth.set_text("Войти")
+            self.btn_auth.set_base_color(CARD_INNER, border_color=BTN_PRIMARY)
+            return
+        credits = int(self.auth_user.get("credits", 0))
+        self.btn_auth.set_text(f"{credits} кр.")
+        if credits > 0:
+            self.btn_auth.set_base_color((0.09, 0.30, 0.24, 1), border_color=ACCENT_TEAL)
+        else:
+            self.btn_auth.set_base_color((0.32, 0.12, 0.14, 1), border_color=DANGER)
+
+    def on_auth_pill_press(self):
+        if self.is_busy:
+            return
+        if self.auth_token and self.auth_user:
+            self.open_profile_popup()
+        else:
+            self.open_login_popup()
+
+    def _refresh_me_bg(self, on_done=None):
+        token = self.auth_token
+        if not token:
+            return
+        try:
+            with requests.get(
+                api_url("/me"),
+                headers={"Authorization": f"Bearer {token}"},
+                timeout=(8, 15),
+            ) as resp:
+                if resp.status_code == 401:
+                    self._clear_auth_local_ui()
+                    if on_done:
+                        on_done(None, "Сессия истекла — войди заново.")
+                    return
+                if resp.status_code == 200:
+                    user = resp.json()
+                    self._update_user_ui(user)
+                    if on_done:
+                        on_done(user, "")
+                    return
+                if on_done:
+                    on_done(None, f"Ошибка сервера ({resp.status_code})")
+        except Exception as e:
+            if on_done:
+                on_done(None, f"Нет связи: {e}")
+
+    @mainthread
+    def _clear_auth_local_ui(self):
+        self._clear_auth_local()
+
+    @mainthread
+    def _update_user_ui(self, user: dict):
+        self.auth_user = user
+        if self.auth_token:
+            self._save_auth(self.auth_token, user)
+        self._apply_auth_pill()
+
+    @mainthread
+    def _close_active_auth_popup(self):
+        if self._active_auth_popup is not None:
+            try:
+                self._active_auth_popup.dismiss()
+            except Exception:
+                pass
+            self._active_auth_popup = None
+
+    @mainthread
+    def open_login_popup(self, hint_msg: str = ""):
+        self._close_active_auth_popup()
+
+        box = BoxLayout(orientation="vertical", spacing=dp(12), padding=dp(14))
+
+        info = Label(
+            text=(
+                f"1. Открой Telegram-бот @{TG_BOT_USERNAME}\n"
+                "2. Нажми «Поделиться номером»\n"
+                "3. Введи 6-значный код ниже:"
+            ),
+            font_size=sp(13),
+            color=TEXT_PRIMARY,
+            halign="left",
+            valign="middle",
+            size_hint_y=None,
+            height=dp(72),
+        )
+        info.bind(size=info.setter("text_size"))
+        box.add_widget(info)
+
+        btn_bot = PillButton(
+            text=f"Открыть @{TG_BOT_USERNAME}",
+            bg_color=(0.14, 0.52, 0.85, 1),
+            font_size=14,
+            radius=12,
+            size_hint_y=None,
+            height=dp(44),
+        )
+        btn_bot.bind(
+            on_release=lambda *_: open_external_url(f"https://t.me/{TG_BOT_USERNAME}")
+        )
+        box.add_widget(btn_bot)
+
+        code_input = TextInput(
+            hint_text="000000",
+            multiline=False,
+            input_filter="int",
+            input_type="number",
+            halign="center",
+            font_size=sp(24),
+            background_normal="",
+            background_active="",
+            background_color=CARD_INNER,
+            foreground_color=TEXT_PRIMARY,
+            hint_text_color=TEXT_MUTED,
+            cursor_color=BTN_PRIMARY,
+            size_hint_y=None,
+            height=dp(52),
+            padding=[dp(10), dp(12), dp(10), dp(12)],
+        )
+        code_input.bind(
+            text=lambda inst, val: setattr(inst, "text", val[:6])
+            if len(val) > 6
+            else None
+        )
+        box.add_widget(code_input)
+
+        err_lbl = Label(
+            text=hint_msg,
+            font_size=sp(12),
+            color=(0.98, 0.48, 0.48, 1),
+            halign="center",
+            valign="middle",
+            size_hint_y=None,
+            height=dp(34),
+        )
+        err_lbl.bind(size=err_lbl.setter("text_size"))
+        box.add_widget(err_lbl)
+
+        btn_row = BoxLayout(
+            orientation="horizontal", spacing=dp(10), size_hint_y=None, height=dp(46)
+        )
+        btn_cancel = PillButton(
+            "Закрыть",
+            bg_color=CARD_INNER,
+            border_color=BORDER_SUBTLE,
+            font_size=14,
+            radius=12,
+            size_hint_x=0.40,
+        )
+        btn_verify = PillButton(
+            "Войти по коду",
+            bg_color=ACCENT_TEAL,
+            font_size=14,
+            radius=12,
+            size_hint_x=0.60,
+        )
+        btn_row.add_widget(btn_cancel)
+        btn_row.add_widget(btn_verify)
+        box.add_widget(btn_row)
+
+        popup = Popup(
+            title="Вход через Telegram",
+            content=box,
+            size_hint=(0.92, None),
+            height=dp(360),
+            background_color=BG_DARK,
+        )
+        self._active_auth_popup = popup
+
+        @mainthread
+        def set_login_state(busy: bool, msg: str = "", ok: bool = False):
+            btn_verify.disabled = busy
+            err_lbl.color = (0.45, 0.92, 0.68, 1) if ok else (0.98, 0.48, 0.48, 1)
+            err_lbl.text = msg
+
+        def do_verify(*_):
+            code = code_input.text.strip()
+            if len(code) != 6:
+                set_login_state(False, "Введи ровно 6 цифр из Telegram-бота.")
+                return
+            set_login_state(True, "Проверяю код...", ok=True)
+
+            def task():
+                try:
+                    with requests.post(
+                        api_url("/auth/verify"),
+                        json={"code": code},
+                        timeout=(8, 15),
+                    ) as resp:
+                        if resp.status_code != 200:
+                            set_login_state(False, _extract_error_detail(resp))
+                            return
+                        data = resp.json()
+                        self.auth_token = data["token"]
+                        self._update_user_ui(data["user"])
+                        self._close_active_auth_popup()
+                        self.set_status(
+                            f"Вход выполнен! Баланс: {data['user']['credits']} кр.",
+                            success=True,
+                        )
+                except Exception as e:
+                    set_login_state(False, f"Нет связи с сервером: {e}")
+
+            threading.Thread(target=task, daemon=True).start()
+
+        btn_cancel.bind(on_release=lambda *_: popup.dismiss())
+        btn_verify.bind(on_release=do_verify)
+        popup.open()
+
+    @mainthread
+    def open_profile_popup(self, hint_msg: str = ""):
+        self._close_active_auth_popup()
+        user = self.auth_user or {}
+
+        box = BoxLayout(orientation="vertical", spacing=dp(10), padding=dp(14))
+
+        nick = f"@{user.get('username')}" if user.get("username") else "без ника"
+        phone = user.get("phone") or "не указан"
+        credits = int(user.get("credits", 0))
+
+        def profile_text(u):
+            n = f"@{u.get('username')}" if u.get("username") else "без ника"
+            ph = u.get("phone") or "не указан"
+            cr = int(u.get("credits", 0))
+            return (
+                f"Ник: {n}\n"
+                f"Телефон: {ph}\n"
+                f"ID: {u.get('tg_id', '-')}\n\n"
+                f"Баланс: {cr} кр."
+            )
+
+        card = RoundedBox(
+            orientation="vertical",
+            bg_color=CARD_INNER,
+            border_color=BORDER_SUBTLE,
+            radius=12,
+            padding=dp(12),
+            size_hint_y=None,
+            height=dp(112),
+        )
+        info_lbl = Label(
+            text=profile_text(user),
+            font_size=sp(13.5),
+            color=TEXT_PRIMARY,
+            halign="left",
+            valign="middle",
+        )
+        info_lbl.bind(size=info_lbl.setter("text_size"))
+        card.add_widget(info_lbl)
+        box.add_widget(card)
+
+        tariff_lbl = Label(
+            text="Печатный текст: 1 кр./стр. • Рукописный: 2 кр./стр.\nОфлайн PDF: бесплатно (0 кр.)",
+            font_size=sp(11.5),
+            color=TEXT_MUTED,
+            halign="center",
+            valign="middle",
+            size_hint_y=None,
+            height=dp(36),
+        )
+        tariff_lbl.bind(size=tariff_lbl.setter("text_size"))
+        box.add_widget(tariff_lbl)
+
+        status_lbl = Label(
+            text=hint_msg,
+            font_size=sp(12),
+            color=(0.98, 0.55, 0.45, 1) if hint_msg else TEXT_MUTED,
+            halign="center",
+            valign="middle",
+            size_hint_y=None,
+            height=dp(24),
+        )
+        status_lbl.bind(size=status_lbl.setter("text_size"))
+        box.add_widget(status_lbl)
+
+        btn_topup = PillButton(
+            text="Пополнить в Telegram",
+            bg_color=ACCENT_TEAL,
+            font_size=15,
+            radius=12,
+            size_hint_y=None,
+            height=dp(46),
+        )
+        btn_topup.bind(
+            on_release=lambda *_: open_external_url(
+                f"https://t.me/{TG_BOT_USERNAME}?start=buy"
+            )
+        )
+        box.add_widget(btn_topup)
+
+        row = BoxLayout(
+            orientation="horizontal", spacing=dp(10), size_hint_y=None, height=dp(44)
+        )
+        btn_refresh = PillButton(
+            "Обновить",
+            bg_color=BTN_PRIMARY,
+            font_size=14,
+            radius=12,
+        )
+        btn_logout = PillButton(
+            "Выйти",
+            bg_color=(0.30, 0.12, 0.14, 1),
+            border_color=DANGER,
+            font_size=14,
+            radius=12,
+        )
+        row.add_widget(btn_refresh)
+        row.add_widget(btn_logout)
+        box.add_widget(row)
+
+        popup = Popup(
+            title="Мой аккаунт",
+            content=box,
+            size_hint=(0.92, None),
+            height=dp(380),
+            background_color=BG_DARK,
+        )
+        self._active_auth_popup = popup
+
+        @mainthread
+        def on_refreshed(u, err):
+            btn_refresh.disabled = False
+            if u:
+                info_lbl.text = profile_text(u)
+                status_lbl.color = (0.45, 0.92, 0.68, 1)
+                status_lbl.text = "Баланс обновлён."
+            elif err:
+                status_lbl.color = (0.98, 0.48, 0.48, 1)
+                status_lbl.text = err
+
+        def do_refresh(*_):
+            btn_refresh.disabled = True
+            status_lbl.text = "Обновляю..."
+            threading.Thread(
+                target=self._refresh_me_bg, args=(on_refreshed,), daemon=True
+            ).start()
+
+        def do_logout(*_):
+            old_token = self.auth_token
+            self._clear_auth_local()
+            popup.dismiss()
+            self.set_status("Ты вышел из аккаунта.")
+            if old_token:
+                def bg_out():
+                    try:
+                        requests.post(
+                            api_url("/auth/logout"),
+                            headers={"Authorization": f"Bearer {old_token}"},
+                            timeout=(5, 10),
+                        )
+                    except Exception:
+                        pass
+                threading.Thread(target=bg_out, daemon=True).start()
+
+        btn_refresh.bind(on_release=do_refresh)
+        btn_logout.bind(on_release=do_logout)
+        popup.open()
 
     # ---------- Окно настроек форматирования ----------
 
@@ -1479,10 +1923,8 @@ class Photo2DocApp(App):
 
         def apply_margin_preset(vals):
             t, b, l, r = vals
-            draft["margin_top"] = t
-            draft["margin_bottom"] = b
-            draft["margin_left"] = l
-            draft["margin_right"] = r
+            draft["margin_top"], draft["margin_bottom"] = t, b
+            draft["margin_left"], draft["margin_right"] = l, r
             step_m_top.set_value(t)
             step_m_bot.set_value(b)
             step_m_left.set_value(l)
@@ -1857,7 +2299,7 @@ class Photo2DocApp(App):
         except Exception as e:
             self.set_status(f"Не удалось открыть файл: {e}", error=True)
 
-    # ---------- Выбор формата и переключатели ----------
+    # ---------- Выбор формата и обновление UI ----------
 
     def _set_scan_filter(self, enabled: bool):
         self.scan_filter_enabled = enabled
@@ -1866,6 +2308,22 @@ class Photo2DocApp(App):
     def _set_handwriting(self, enabled: bool):
         self.handwriting_enabled = enabled
         self._save_prefs()
+        self._refresh_convert_label()
+
+    def _refresh_convert_label(self):
+        meta = FORMAT_META[self.selected_format]
+        count = len(self.items)
+        if self.selected_format == "pdf":
+            self.btn_convert.set_text(
+                "Создать PDF (бесплатно)" if count else "Создать PDF"
+            )
+        else:
+            if count:
+                cost = count * (2 if self.handwriting_enabled else 1)
+                short = "Word" if self.selected_format == "docx" else "Excel"
+                self.btn_convert.set_text(f"Создать {short} ({cost} кр.)")
+            else:
+                self.btn_convert.set_text(meta["button"])
 
     def select_format(self, fmt_key: str):
         if self.is_busy:
@@ -1877,13 +2335,12 @@ class Photo2DocApp(App):
         for key, card in self.format_cards.items():
             card.set_active(key == self.selected_format)
         meta = FORMAT_META[self.selected_format]
-        self.btn_convert.set_text(meta["button"])
         self.btn_convert.set_base_color(meta["accent"])
+        self._refresh_convert_label()
         self.settings_row.set_summary(
             format_summary(self.fmt_options, self.selected_format)
         )
 
-        # Показываем ровно один контекстный переключатель под «Настройками форматирования»
         if self.selected_format == "pdf":
             if self.handwriting_toggle.parent is not None:
                 self.fmt_card.remove_widget(self.handwriting_toggle)
@@ -1901,6 +2358,7 @@ class Photo2DocApp(App):
         self.photos_title.text = f"1. Фотографии ({count})"
         self.btn_clear.disabled = self.is_busy or count == 0
         self.btn_convert.disabled = self.is_busy or count == 0
+        self._refresh_convert_label()
 
         self.preview_container.clear_widgets()
         self.thumb_strip.clear_widgets()
@@ -1918,6 +2376,7 @@ class Photo2DocApp(App):
         self.is_busy = busy
         self.btn_camera.disabled = busy
         self.btn_gallery.disabled = busy
+        self.btn_auth.disabled = busy
         self.btn_clear.disabled = busy or not self.items
         self.btn_convert.disabled = busy or not self.items
         self.settings_row.disabled = busy
@@ -1971,6 +2430,9 @@ class Photo2DocApp(App):
         if fmt == "pdf":
             self._run_pdf(files, fallback_dir, opts, self.scan_filter_enabled)
         else:
+            if not self.auth_token:
+                self.open_login_popup("Для Word и Excel войди через Telegram-бот.")
+                return
             self._run_server(fmt, files, fallback_dir, opts, self.handwriting_enabled)
 
     def _run_pdf(
@@ -2017,11 +2479,7 @@ class Photo2DocApp(App):
         opts: dict,
         handwriting: bool,
     ):
-        url = resolve_backend_url()
-        if "ВАШ-ПРОЕКТ" in url or not url.startswith(("http://", "https://")):
-            self.set_status("Укажи реальный BACKEND_URL в main.py.", error=True)
-            return
-
+        token = self.auth_token
         self.set_busy(True)
         mode_txt = ", рукописный" if handwriting else ""
         self.set_status(
@@ -2044,8 +2502,10 @@ class Photo2DocApp(App):
                     )
                     for idx, path in enumerate(files)
                 ]
+                headers = {"Authorization": f"Bearer {token}"} if token else {}
                 with requests.post(
-                    url,
+                    api_url("/convert"),
+                    headers=headers,
                     data={
                         "fmt": fmt,
                         "options": json.dumps(opts, ensure_ascii=False),
@@ -2054,12 +2514,32 @@ class Photo2DocApp(App):
                     files=payload,
                     timeout=(10, 130),
                 ) as resp:
+                    if resp.status_code == 401:
+                        self._clear_auth_local_ui()
+                        detail = _extract_error_detail(resp)
+                        self.set_status(detail, error=True)
+                        self.open_login_popup(detail)
+                        return
+                    if resp.status_code == 402:
+                        detail = _extract_error_detail(resp)
+                        self.set_status(detail, error=True)
+                        self._refresh_me_bg()
+                        self.open_profile_popup(detail)
+                        return
                     if resp.status_code != 200:
+                        detail = _extract_error_detail(resp)
                         self.set_status(
-                            f"Ошибка сервера ({resp.status_code})\n{resp.text[:180]}",
+                            f"Ошибка сервера ({resp.status_code}):\n{detail}",
                             error=True,
                         )
                         return
+
+                    credits_hdr = resp.headers.get("X-Credits-Left")
+                    if credits_hdr is not None and credits_hdr.isdigit():
+                        updated_user = dict(self.auth_user or {})
+                        updated_user["credits"] = int(credits_hdr)
+                        self._update_user_ui(updated_user)
+
                     ctype = resp.headers.get("Content-Type", "").lower()
                     content = resp.content
                     if not content or "text/html" in ctype:
@@ -2068,7 +2548,14 @@ class Photo2DocApp(App):
 
                 out_name = f"scan_{datetime.now():%Y%m%d_%H%M%S}.{fmt}"
                 out_path, uri = save_output(content, out_name, fmt, fallback_dir)
-                self.set_status(f"Готово! Сохранено:\n{out_path}", success=True)
+                left_txt = (
+                    f"\nОсталось кредитов: {self.auth_user['credits']}"
+                    if self.auth_user and "credits" in self.auth_user
+                    else ""
+                )
+                self.set_status(
+                    f"Готово! Сохранено:\n{out_path}{left_txt}", success=True
+                )
                 self._show_open_button(uri, fmt)
             except requests.exceptions.Timeout:
                 self.set_status("Таймаут: сервер не ответил вовремя.", error=True)
