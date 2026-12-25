@@ -22,13 +22,17 @@ from kivy.uix.scrollview import ScrollView
 from kivy.uix.widget import Widget
 from kivy.utils import platform
 from PIL import Image as PILImage
-from PIL import ImageOps
+from PIL import ImageFilter, ImageOps
 
-# Вставь сюда свой рабочий адрес Amvera:
+# Вставь сюда свой рабочий адрес Amvera (с /convert или без — допишется само):
 BACKEND_URL = "https://photo2dock-dima86.mia0.amvera.dev"
 
 REQ_PICK_IMAGES = 1001
 REQ_CAPTURE_CAMERA = 1002
+
+A4_PORTRAIT_PX = (1240, 1754)   # 210x297 мм при 150 DPI
+A4_LANDSCAPE_PX = (1754, 1240)
+A4_MARGIN_PX = 48
 
 MIME_MAP = {
     "pdf": "application/pdf",
@@ -39,7 +43,7 @@ MIME_MAP = {
 FORMAT_META = {
     "pdf": {
         "title": "PDF",
-        "subtitle": "Офлайн",
+        "subtitle": "Офлайн A4",
         "button": "Создать PDF",
         "accent": (0.14, 0.72, 0.50, 1),
     },
@@ -111,6 +115,13 @@ def build_error_widget(err_text: str) -> ScrollView:
     return sv
 
 
+def resolve_backend_url() -> str:
+    url = BACKEND_URL.strip().rstrip("/")
+    if not url.endswith("/convert"):
+        url += "/convert"
+    return url
+
+
 # ---------- Работа с изображениями ----------
 
 def load_rgb_image(path: str, max_side: int) -> PILImage.Image:
@@ -128,6 +139,88 @@ def load_rgb_image(path: str, max_side: int) -> PILImage.Image:
             img = img.convert("RGB")
         img.thumbnail((max_side, max_side))
         return img.copy()
+
+
+def enhance_document_scan(img: PILImage.Image) -> PILImage.Image:
+    """Убирает серый фон/тени и повышает резкость текста (чистый Pillow, без OpenCV)."""
+    gray = img.convert("L")
+    small = gray.copy()
+    small.thumbnail((160, 160))
+    small = small.filter(ImageFilter.GaussianBlur(radius=8))
+    resample = (
+        PILImage.Resampling.BILINEAR
+        if hasattr(PILImage, "Resampling")
+        else PILImage.BILINEAR
+    )
+    bg = small.resize(gray.size, resample)
+
+    # Таблица нормализации: делим пиксель на яркость локального фона и выбеливаем светлый шум
+    lut = []
+    for b in range(256):
+        denom = max(32, b)
+        row = bytearray(256)
+        for p in range(256):
+            v = min(255, (p * 255) // denom)
+            if v >= 224:
+                v = 255
+            else:
+                v = int(((v / 224.0) ** 1.18) * 255)
+            row[p] = v
+        lut.append(row)
+
+    g_bytes = gray.tobytes()
+    b_bytes = bg.tobytes()
+    out = bytearray(len(g_bytes))
+    for i, (p, b) in enumerate(zip(g_bytes, b_bytes)):
+        out[i] = lut[b][p]
+
+    cleaned = PILImage.frombytes("L", gray.size, bytes(out))
+    cleaned = cleaned.filter(
+        ImageFilter.UnsharpMask(radius=1.0, percent=110, threshold=4)
+    )
+    result = cleaned.convert("RGB")
+
+    gray.close()
+    small.close()
+    bg.close()
+    cleaned.close()
+    return result
+
+
+def make_a4_pdf_page(path: str, apply_scan_filter: bool = True) -> PILImage.Image:
+    """Готовит ровную белую страницу A4 с полями и (по желанию) скан-фильтром."""
+    src = load_rgb_image(path, max_side=1800)
+    try:
+        is_landscape = src.width > src.height
+        page_w, page_h = A4_LANDSCAPE_PX if is_landscape else A4_PORTRAIT_PX
+        inner_w = page_w - 2 * A4_MARGIN_PX
+        inner_h = page_h - 2 * A4_MARGIN_PX
+
+        resample = (
+            PILImage.Resampling.LANCZOS
+            if hasattr(PILImage, "Resampling")
+            else PILImage.LANCZOS
+        )
+        # Масштабируем до рабочего размера страницы (быстрее для фильтра и аккуратнее на A4)
+        scale = min(inner_w / src.width, inner_h / src.height)
+        new_w = max(1, int(src.width * scale))
+        new_h = max(1, int(src.height * scale))
+        fitted = src.resize((new_w, new_h), resample)
+
+        if apply_scan_filter:
+            processed = enhance_document_scan(fitted)
+            fitted.close()
+        else:
+            processed = fitted
+
+        page = PILImage.new("RGB", (page_w, page_h), (255, 255, 255))
+        offset_x = (page_w - processed.width) // 2
+        offset_y = (page_h - processed.height) // 2
+        page.paste(processed, (offset_x, offset_y))
+        processed.close()
+        return page
+    finally:
+        src.close()
 
 
 def compress_image(path: str, max_side: int = 1400, quality: int = 82) -> bytes:
@@ -150,6 +243,15 @@ def create_thumbnail(src_path: str, thumb_dir: str) -> str:
 
 
 # ---------- Сохранение и Android Intent ----------
+
+def make_android_chooser(intent, title_text: str):
+    from jnius import autoclass, cast
+
+    Intent = autoclass("android.content.Intent")
+    JavaString = autoclass("java.lang.String")
+    title = cast("java.lang.CharSequence", JavaString(title_text))
+    return Intent.createChooser(intent, title)
+
 
 def save_output(data: bytes, filename: str, fmt: str, fallback_dir: str):
     """Возвращает (отображаемый_путь, android_content_uri_или_None)."""
@@ -490,6 +592,50 @@ class FormatCard(ButtonBehavior, RoundedBox):
             self.sub_lbl.color = TEXT_MUTED
 
 
+class ScanToggleRow(ButtonBehavior, RoundedBox):
+    """Переключатель скан-фильтра (выбеливание теней + резкость) для PDF."""
+
+    def __init__(self, on_toggle, active=True, **kwargs):
+        super().__init__(
+            orientation="horizontal",
+            bg_color=(0.08, 0.11, 0.15, 1),
+            border_color=BORDER_SUBTLE,
+            border_width=1.0,
+            radius=12,
+            padding=[dp(12), dp(8), dp(12), dp(8)],
+            spacing=dp(10),
+            size_hint_y=None,
+            height=dp(44),
+            **kwargs,
+        )
+        self._active = active
+        self._on_toggle = on_toggle
+
+        self.badge = CheckBadge(accent=FORMAT_META["pdf"]["accent"], active=active)
+        badge_wrap = BoxLayout(size_hint=(None, 1), width=dp(24))
+        badge_wrap.add_widget(self.badge)
+        self.badge.pos_hint = {"center_y": 0.5}
+        self.add_widget(badge_wrap)
+
+        self.lbl = Label(
+            text="Скан-фильтр: белый фон и чёткий текст",
+            font_size=sp(12.5),
+            color=TEXT_PRIMARY if active else TEXT_MUTED,
+            halign="left",
+            valign="middle",
+        )
+        self.lbl.bind(size=self.lbl.setter("text_size"))
+        self.add_widget(self.lbl)
+
+        self.bind(on_release=self._handle_press)
+
+    def _handle_press(self, *_):
+        self._active = not self._active
+        self.badge.set_active(self._active)
+        self.lbl.color = TEXT_PRIMARY if self._active else TEXT_MUTED
+        self._on_toggle(self._active)
+
+
 class ThumbCard(FloatLayout):
     def __init__(self, index: int, thumb_path: str, on_remove, **kwargs):
         super().__init__(size_hint=(None, None), size=(dp(112), dp(148)), **kwargs)
@@ -543,6 +689,7 @@ class Photo2DocApp(App):
         self.title = "Photo2Doc"
         self.items: list[dict] = []
         self.selected_format = "pdf"
+        self.scan_filter_enabled = True
         self.is_busy = False
         self.last_saved_uri = None
         self.last_saved_fmt = None
@@ -565,10 +712,12 @@ class Photo2DocApp(App):
         root.bind(minimum_height=root.setter("height"))
         scroll.add_widget(root)
 
-        # 1. Заголовок
+        # 1. Заголовок (автовысота подзаголовка — ничего не обрезается)
         header = BoxLayout(
-            orientation="vertical", size_hint_y=None, height=dp(58), spacing=dp(2)
+            orientation="vertical", size_hint_y=None, spacing=dp(4)
         )
+        header.bind(minimum_height=header.setter("height"))
+
         title_lbl = Label(
             text="Photo2Doc",
             font_size=sp(24),
@@ -580,16 +729,22 @@ class Photo2DocApp(App):
             height=dp(32),
         )
         title_lbl.bind(size=title_lbl.setter("text_size"))
+
         subtitle_lbl = Label(
             text="Сфотографируй или выбери документы, затем формат",
             font_size=sp(13),
             color=TEXT_MUTED,
             halign="left",
-            valign="middle",
+            valign="top",
             size_hint_y=None,
-            height=dp(22),
+            height=dp(36),
         )
-        subtitle_lbl.bind(size=subtitle_lbl.setter("text_size"))
+        subtitle_lbl.bind(
+            size=lambda inst, val: setattr(inst, "text_size", (max(1, val[0]), None)),
+            texture_size=lambda inst, val: setattr(
+                inst, "height", max(dp(22), val[1] + dp(4))
+            ),
+        )
         header.add_widget(title_lbl)
         header.add_widget(subtitle_lbl)
         root.add_widget(header)
@@ -695,13 +850,13 @@ class Photo2DocApp(App):
         root.add_widget(photos_card)
 
         # 3. Карточка выбора формата
-        fmt_card = RoundedBox(
+        self.fmt_card = RoundedBox(
             orientation="vertical",
             padding=dp(14),
             spacing=dp(12),
             size_hint_y=None,
         )
-        fmt_card.bind(minimum_height=fmt_card.setter("height"))
+        self.fmt_card.bind(minimum_height=self.fmt_card.setter("height"))
 
         fmt_title = Label(
             text="2. Выбери формат результата",
@@ -714,7 +869,7 @@ class Photo2DocApp(App):
             height=dp(24),
         )
         fmt_title.bind(size=fmt_title.setter("text_size"))
-        fmt_card.add_widget(fmt_title)
+        self.fmt_card.add_widget(fmt_title)
 
         fmt_row = BoxLayout(
             orientation="horizontal", spacing=dp(10), size_hint_y=None, height=dp(104)
@@ -724,8 +879,12 @@ class Photo2DocApp(App):
             card = FormatCard(key, on_select=self.select_format)
             self.format_cards[key] = card
             fmt_row.add_widget(card)
-        fmt_card.add_widget(fmt_row)
-        root.add_widget(fmt_card)
+        self.fmt_card.add_widget(fmt_row)
+
+        self.scan_toggle = ScanToggleRow(
+            on_toggle=self._set_scan_filter, active=self.scan_filter_enabled
+        )
+        root.add_widget(self.fmt_card)
 
         # 4. Главная кнопка запуска
         self.btn_convert = PillButton(
@@ -776,7 +935,6 @@ class Photo2DocApp(App):
         self.btn_open_result.bind(on_release=lambda *_: self.open_saved_file())
         root.add_widget(self.status_card)
 
-        # Обновляем состояние синхронно прямо в build()
         self._apply_format_ui()
         self._apply_photos_ui()
         return scroll
@@ -960,7 +1118,7 @@ class Photo2DocApp(App):
                 intent.setType("image/*")
                 intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, True)
                 intent.addCategory(Intent.CATEGORY_OPENABLE)
-                chooser = Intent.createChooser(intent, "Выбери фото")
+                chooser = make_android_chooser(intent, "Выбери фото")
                 activity.startActivityForResult(chooser, REQ_PICK_IMAGES)
             except Exception as e:
                 self.set_status(f"Не удалось открыть галерею: {e}", error=True)
@@ -1013,12 +1171,15 @@ class Photo2DocApp(App):
             intent = Intent(Intent.ACTION_VIEW)
             intent.setDataAndType(self.last_saved_uri, mime)
             intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            chooser = Intent.createChooser(intent, "Открыть документ")
+            chooser = make_android_chooser(intent, "Открыть документ")
             activity.startActivity(chooser)
         except Exception as e:
             self.set_status(f"Не удалось открыть файл: {e}", error=True)
 
     # ---------- Выбор формата и обновление UI ----------
+
+    def _set_scan_filter(self, enabled: bool):
+        self.scan_filter_enabled = enabled
 
     def select_format(self, fmt_key: str):
         if self.is_busy:
@@ -1032,6 +1193,12 @@ class Photo2DocApp(App):
         meta = FORMAT_META[self.selected_format]
         self.btn_convert.set_text(meta["button"])
         self.btn_convert.set_base_color(meta["accent"])
+
+        if self.selected_format == "pdf":
+            if self.scan_toggle.parent is None:
+                self.fmt_card.add_widget(self.scan_toggle)
+        elif self.scan_toggle.parent is not None:
+            self.fmt_card.remove_widget(self.scan_toggle)
 
     def _apply_photos_ui(self):
         count = len(self.items)
@@ -1057,6 +1224,7 @@ class Photo2DocApp(App):
         self.btn_gallery.disabled = busy
         self.btn_clear.disabled = busy or not self.items
         self.btn_convert.disabled = busy or not self.items
+        self.scan_toggle.disabled = busy
         for card in self.format_cards.values():
             card.disabled = busy
 
@@ -1102,24 +1270,27 @@ class Photo2DocApp(App):
 
         self._hide_open_button()
         if fmt == "pdf":
-            self._run_pdf(files, fallback_dir)
+            self._run_pdf(files, fallback_dir, self.scan_filter_enabled)
         else:
             self._run_server(fmt, files, fallback_dir)
 
-    def _run_pdf(self, files: list[str], fallback_dir: str):
+    def _run_pdf(self, files: list[str], fallback_dir: str, scan_filter: bool):
         self.set_busy(True)
-        self.set_status(f"Собираю PDF из {len(files)} фото...")
+        mode_txt = " (скан A4)" if scan_filter else " (оригинал A4)"
+        self.set_status(f"Собираю PDF из {len(files)} фото{mode_txt}...")
 
         def task():
-            pil_images: list[PILImage.Image] = []
+            pages: list[PILImage.Image] = []
             try:
-                pil_images = [load_rgb_image(p, max_side=2000) for p in files]
+                pages = [
+                    make_a4_pdf_page(p, apply_scan_filter=scan_filter) for p in files
+                ]
                 buf = io.BytesIO()
-                pil_images[0].save(
+                pages[0].save(
                     buf,
                     format="PDF",
                     save_all=True,
-                    append_images=pil_images[1:],
+                    append_images=pages[1:],
                     resolution=150.0,
                 )
                 out_name = f"scan_{datetime.now():%Y%m%d_%H%M%S}.pdf"
@@ -1129,7 +1300,7 @@ class Photo2DocApp(App):
             except Exception as e:
                 self.set_status(f"Ошибка PDF: {e}", error=True)
             finally:
-                for im in pil_images:
+                for im in pages:
                     im.close()
                 self.set_busy(False)
 
@@ -1142,6 +1313,7 @@ class Photo2DocApp(App):
             self.set_status("Укажи реальный BACKEND_URL в main.py.", error=True)
             return
 
+        url = resolve_backend_url()
         self.set_busy(True)
         self.set_status(f"Отправляю {len(files)} фото на разбор ({fmt.upper()})...")
 
@@ -1152,14 +1324,14 @@ class Photo2DocApp(App):
                     for idx, path in enumerate(files)
                 ]
                 with requests.post(
-                    BACKEND_URL,
+                    url,
                     data={"fmt": fmt},
                     files=payload,
                     timeout=(10, 120),
                 ) as resp:
                     if resp.status_code != 200:
                         self.set_status(
-                            f"Ошибка сервера ({resp.status_code}): {resp.text[:140]}",
+                            f"Ошибка сервера ({resp.status_code})\n{url}\n{resp.text[:140]}",
                             error=True,
                         )
                         return
