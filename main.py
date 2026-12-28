@@ -28,7 +28,7 @@ from kivy.utils import platform
 from PIL import Image as PILImage
 from PIL import ImageFilter, ImageOps
 
-API_BASE_URL = "https://photo2dock-dima86.mia0.amvera.dev"
+API_BASE_URL = "https://photo2dock-dima86.mia0.amvera.tech"
 TG_BOT_USERNAME = "phototodoc_bot"
 
 REQ_PICK_IMAGES = 1001
@@ -77,8 +77,9 @@ ALIGN_ITEMS = [
     ("right", "Право"),
 ]
 ORIENT_ITEMS = [
-    ("portrait", "Книжная"),
-    ("landscape", "Альбомная"),
+    ("auto", "Авто"),
+    ("portrait", "Книжн."),
+    ("landscape", "Альбом."),
 ]
 PAPER_ITEMS = [
     ("A4", "A4"),
@@ -101,7 +102,7 @@ DEFAULT_OPTIONS = {
     "margin_bottom": 2.0,
     "margin_left": 3.0,
     "margin_right": 1.5,
-    "orientation": "portrait",
+    "orientation": "auto",
     "paper_size": "A4",
     "page_numbers": True,
     "table_borders": True,
@@ -120,6 +121,7 @@ TEXT_MUTED = (0.58, 0.64, 0.74, 1)
 BTN_PRIMARY = (0.24, 0.51, 0.96, 1)
 BTN_PRIMARY_DIM = (0.18, 0.22, 0.30, 1)
 ACCENT_TEAL = (0.14, 0.72, 0.50, 1)
+ACCENT_AMBER = (0.92, 0.64, 0.18, 1)
 DANGER = (0.90, 0.28, 0.30, 1)
 
 IMAGE_FILTERS = [
@@ -137,7 +139,6 @@ def api_url(path: str) -> str:
 
 
 def open_telegram_bot(start_param: str = ""):
-    """Открывает сразу приложение Telegram через tg://, при ошибке — https://t.me/."""
     tg_url = f"tg://resolve?domain={TG_BOT_USERNAME}"
     web_url = f"https://t.me/{TG_BOT_USERNAME}"
     if start_param:
@@ -210,14 +211,15 @@ def format_summary(opts: dict, fmt: str) -> str:
         f"{_fmt_num(opts['margin_top'])}/{_fmt_num(opts['margin_bottom'])}/"
         f"{_fmt_num(opts['margin_left'])}/{_fmt_num(opts['margin_right'])} см"
     )
-    orient = "Альбом." if opts["orientation"] == "landscape" else "Книжн."
+    orient_map = {"auto": "Авто", "landscape": "Альбом.", "portrait": "Книжн."}
+    orient = orient_map.get(opts["orientation"], "Авто")
     if fmt == "pdf":
         return f"{opts['paper_size']} • {orient} • Поля {margins}"
     if fmt == "xlsx":
         return f"{opts['font_name']} • {opts['font_size']} pt • {opts['paper_size']} • {orient}"
     return (
         f"{opts['font_name']} • {opts['font_size']} pt • "
-        f"Инт. {opts['line_spacing']} • Поля {margins}"
+        f"Инт. {opts['line_spacing']} • {orient} • Поля {margins}"
     )
 
 
@@ -230,8 +232,6 @@ def _extract_error_detail(resp: requests.Response) -> str:
         pass
     return (resp.text or "")[:180]
 
-
-# ---------- Работа с изображениями ----------
 
 def load_rgb_image(path: str, max_side: int) -> PILImage.Image:
     with PILImage.open(path) as raw:
@@ -306,10 +306,10 @@ def make_pdf_page(
         base_w, base_h = (
             (1240, 1754) if opts["paper_size"] == "A4" else (1275, 1650)
         )
-        if opts["orientation"] == "landscape":
-            page_w, page_h = base_h, base_w
-        else:
-            page_w, page_h = base_w, base_h
+        orient = opts["orientation"]
+        if orient == "auto":
+            orient = "landscape" if src.width > src.height else "portrait"
+        page_w, page_h = (base_h, base_w) if orient == "landscape" else (base_w, base_h)
 
         m_top = cm_to_px_150dpi(opts["margin_top"])
         m_bot = cm_to_px_150dpi(opts["margin_bottom"])
@@ -363,8 +363,6 @@ def create_thumbnail(src_path: str, thumb_dir: str) -> str:
         f.write(data)
     return out_path
 
-
-# ---------- Сохранение и Android Intent ----------
 
 def make_android_chooser(intent, title_text: str):
     from jnius import autoclass, cast
@@ -466,8 +464,6 @@ def copy_uri_to_file(uri, cache_dir: str) -> str:
         in_stream.close()
     return out_path
 
-
-# ---------- UI-компоненты ----------
 
 class RoundedBox(BoxLayout):
     def __init__(
@@ -1090,8 +1086,6 @@ def _section_title(text: str) -> Label:
     return lbl
 
 
-# ---------- Основное приложение ----------
-
 class Photo2DocApp(App):
     def build(self):
         try:
@@ -1142,6 +1136,7 @@ class Photo2DocApp(App):
         opts = dict(DEFAULT_OPTIONS)
         handwriting = False
         scan_filter = True
+        exact_layout = False
         path = self._settings_path()
         try:
             if os.path.isfile(path):
@@ -1155,9 +1150,11 @@ class Photo2DocApp(App):
                         handwriting = bool(saved["handwriting"])
                     if "scan_filter" in saved:
                         scan_filter = bool(saved["scan_filter"])
+                    if "exact_layout" in saved:
+                        exact_layout = bool(saved["exact_layout"])
         except Exception:
             pass
-        return opts, handwriting, scan_filter
+        return opts, handwriting, scan_filter, exact_layout
 
     def _save_prefs(self):
         try:
@@ -1166,6 +1163,7 @@ class Photo2DocApp(App):
                 "options": self.fmt_options,
                 "handwriting": self.handwriting_enabled,
                 "scan_filter": self.scan_filter_enabled,
+                "exact_layout": self.exact_layout_enabled,
             }
             with open(self._settings_path(), "w", encoding="utf-8") as f:
                 json.dump(payload, f, ensure_ascii=False, indent=2)
@@ -1176,9 +1174,12 @@ class Photo2DocApp(App):
         self.title = "Photo2Doc"
         self.items: list[dict] = []
         self.selected_format = "pdf"
-        self.fmt_options, self.handwriting_enabled, self.scan_filter_enabled = (
-            self._load_prefs()
-        )
+        (
+            self.fmt_options,
+            self.handwriting_enabled,
+            self.scan_filter_enabled,
+            self.exact_layout_enabled,
+        ) = self._load_prefs()
         self.auth_token, self.auth_user = self._load_auth()
         self.is_busy = False
         self.last_saved_uri = None
@@ -1203,7 +1204,6 @@ class Photo2DocApp(App):
         root.bind(minimum_height=root.setter("height"))
         scroll.add_widget(root)
 
-        # 1. Заголовок + кнопка аккаунта/баланса
         header = BoxLayout(orientation="vertical", size_hint_y=None, spacing=dp(4))
         header.bind(minimum_height=header.setter("height"))
 
@@ -1253,7 +1253,6 @@ class Photo2DocApp(App):
         header.add_widget(subtitle_lbl)
         root.add_widget(header)
 
-        # 2. Карточка фото
         photos_card = RoundedBox(
             orientation="vertical",
             padding=dp(14),
@@ -1351,7 +1350,6 @@ class Photo2DocApp(App):
         photos_card.add_widget(src_row)
         root.add_widget(photos_card)
 
-        # 3. Карточка формата и настроек
         self.fmt_card = RoundedBox(
             orientation="vertical",
             padding=dp(14),
@@ -1392,9 +1390,17 @@ class Photo2DocApp(App):
             accent=FORMAT_META["pdf"]["accent"],
             on_toggle=self._set_scan_filter,
         )
+        self.exact_toggle = OptionToggle(
+            text="Точная копия (макет и таблицы)",
+            subtitle="Таблицы в Word, ширины, слияния, подписи • +1 кр./стр.",
+            active=self.exact_layout_enabled,
+            accent=ACCENT_AMBER,
+            highlight_border=True,
+            on_toggle=self._set_exact_layout,
+        )
         self.handwriting_toggle = OptionToggle(
             text="Рукописный текст",
-            subtitle="Фото 2000 px и точный разбор курсива • 2 кр./стр.",
+            subtitle="Фото 2000 px и разбор курсива • +1 кр./стр.",
             active=self.handwriting_enabled,
             accent=FORMAT_META["docx"]["accent"],
             highlight_border=True,
@@ -1402,7 +1408,6 @@ class Photo2DocApp(App):
         )
         root.add_widget(self.fmt_card)
 
-        # 4. Главная кнопка запуска
         self.btn_convert = PillButton(
             text="Создать PDF",
             bg_color=FORMAT_META["pdf"]["accent"],
@@ -1414,7 +1419,6 @@ class Photo2DocApp(App):
         self.btn_convert.bind(on_release=lambda *_: self.start_conversion())
         root.add_widget(self.btn_convert)
 
-        # 5. Статус и результат
         self.status_card = RoundedBox(
             orientation="vertical",
             padding=dp(14),
@@ -1460,10 +1464,7 @@ class Photo2DocApp(App):
 
         return scroll
 
-    # ---------- Авторизация и баланс (Telegram-бот) ----------
-
     def _dismiss_auth_popup_sync(self):
-        """Синхронное закрытие старого окна (без отложенного @mainthread)."""
         popup = self._active_auth_popup
         self._active_auth_popup = None
         if popup is not None:
@@ -1714,7 +1715,10 @@ class Photo2DocApp(App):
         box.add_widget(card)
 
         tariff_lbl = Label(
-            text="Печатный текст: 1 кр./стр. • Рукописный: 2 кр./стр.\nОфлайн PDF: бесплатно (0 кр.)",
+            text=(
+                "Обычный: 1 кр. • Макет: +1 кр. • Рукоп.: +1 кр.\n"
+                "Офлайн PDF: бесплатно (0 кр.)"
+            ),
             font_size=sp(11.5),
             color=TEXT_MUTED,
             halign="center",
@@ -1815,8 +1819,6 @@ class Photo2DocApp(App):
         btn_refresh.bind(on_release=do_refresh)
         btn_logout.bind(on_release=do_logout)
         popup.open()
-
-    # ---------- Окно настроек форматирования ----------
 
     def open_formatting_popup(self):
         if self.is_busy:
@@ -1945,34 +1947,41 @@ class Photo2DocApp(App):
         body.add_widget(step_m_left)
         body.add_widget(step_m_right)
 
-        body.add_widget(_section_title("Лист и ориентация"))
-        sheet_row = BoxLayout(
-            orientation="horizontal", spacing=dp(8), size_hint_y=None, height=dp(38)
+        body.add_widget(_section_title("Ориентация листа"))
+        orient_row = BoxLayout(
+            orientation="horizontal", spacing=dp(6), size_hint_y=None, height=dp(38)
         )
         orient_chips = {}
-        paper_chips = {}
 
         def set_orient(val):
             draft["orientation"] = val
             for k, c in orient_chips.items():
                 c.set_active(k == val)
 
+        for key, label in ORIENT_ITEMS:
+            chip = ChipButton(label, active=(draft["orientation"] == key), font_size=11.5)
+            chip.bind(on_release=lambda *_, k=key: set_orient(k))
+            orient_chips[key] = chip
+            orient_row.add_widget(chip)
+        body.add_widget(orient_row)
+
+        body.add_widget(_section_title("Размер бумаги"))
+        paper_row = BoxLayout(
+            orientation="horizontal", spacing=dp(8), size_hint_y=None, height=dp(38)
+        )
+        paper_chips = {}
+
         def set_paper(val):
             draft["paper_size"] = val
             for k, c in paper_chips.items():
                 c.set_active(k == val)
 
-        for key, label in ORIENT_ITEMS:
-            chip = ChipButton(label, active=(draft["orientation"] == key), font_size=11.5)
-            chip.bind(on_release=lambda *_, k=key: set_orient(k))
-            orient_chips[key] = chip
-            sheet_row.add_widget(chip)
         for key, label in PAPER_ITEMS:
-            chip = ChipButton(label, active=(draft["paper_size"] == key), font_size=11.5)
+            chip = ChipButton(label, active=(draft["paper_size"] == key), font_size=12)
             chip.bind(on_release=lambda *_, k=key: set_paper(k))
             paper_chips[key] = chip
-            sheet_row.add_widget(chip)
-        body.add_widget(sheet_row)
+            paper_row.add_widget(chip)
+        body.add_widget(paper_row)
 
         body.add_widget(_section_title("Дополнительно"))
         tog_pages = OptionToggle(
@@ -1988,7 +1997,7 @@ class Photo2DocApp(App):
             on_toggle=lambda v: draft.__setitem__("table_borders", v),
         )
         tog_header = OptionToggle(
-            "Жирная шапка и фильтр (Excel)",
+            "Жирная шапка и фильтр (Excel, обычный)",
             active=draft["table_header"],
             accent=FORMAT_META["xlsx"]["accent"],
             on_toggle=lambda v: draft.__setitem__("table_header", v),
@@ -2000,7 +2009,7 @@ class Photo2DocApp(App):
             on_toggle=lambda v: draft.__setitem__("wrap_text", v),
         )
         tog_zebra = OptionToggle(
-            "Чередовать цвет строк (Excel)",
+            "Чередовать цвет строк (Excel, обычный)",
             active=draft["zebra_rows"],
             accent=FORMAT_META["xlsx"]["accent"],
             on_toggle=lambda v: draft.__setitem__("zebra_rows", v),
@@ -2066,8 +2075,6 @@ class Photo2DocApp(App):
         btn_reset.bind(on_release=do_reset)
         btn_save.bind(on_release=do_save)
         popup.open()
-
-    # ---------- Android activity ----------
 
     def _bind_android_activity(self):
         if self._activity_bound:
@@ -2137,8 +2144,6 @@ class Photo2DocApp(App):
 
         self._add_paths_with_thumbs(copied_paths, errors)
 
-    # ---------- Добавление и удаление фото ----------
-
     def _add_paths_with_thumbs(self, paths: list[str], initial_errors: int = 0):
         self.set_busy(True)
         self.set_status("Подготавливаю превью...")
@@ -2185,8 +2190,6 @@ class Photo2DocApp(App):
         self._hide_open_button()
         self._apply_photos_ui()
         self.set_status("Список фото очищен.")
-
-    # ---------- Камера и Галерея ----------
 
     def open_camera(self):
         if self.is_busy:
@@ -2283,8 +2286,6 @@ class Photo2DocApp(App):
         btn_ok.bind(on_release=confirm)
         popup.open()
 
-    # ---------- Открытие сохранённого файла ----------
-
     def open_saved_file(self):
         if platform != "android" or self.last_saved_uri is None:
             return
@@ -2304,16 +2305,22 @@ class Photo2DocApp(App):
         except Exception as e:
             self.set_status(f"Не удалось открыть файл: {e}", error=True)
 
-    # ---------- Выбор формата и обновление UI ----------
-
     def _set_scan_filter(self, enabled: bool):
         self.scan_filter_enabled = enabled
         self._save_prefs()
+
+    def _set_exact_layout(self, enabled: bool):
+        self.exact_layout_enabled = enabled
+        self._save_prefs()
+        self._refresh_convert_label()
 
     def _set_handwriting(self, enabled: bool):
         self.handwriting_enabled = enabled
         self._save_prefs()
         self._refresh_convert_label()
+
+    def _cost_per_page(self) -> int:
+        return 1 + (1 if self.exact_layout_enabled else 0) + (1 if self.handwriting_enabled else 0)
 
     def _refresh_convert_label(self):
         meta = FORMAT_META[self.selected_format]
@@ -2324,7 +2331,7 @@ class Photo2DocApp(App):
             )
         else:
             if count:
-                cost = count * (2 if self.handwriting_enabled else 1)
+                cost = count * self._cost_per_page()
                 short = "Word" if self.selected_format == "docx" else "Excel"
                 self.btn_convert.set_text(f"Создать {short} ({cost} кр.)")
             else:
@@ -2346,17 +2353,16 @@ class Photo2DocApp(App):
             format_summary(self.fmt_options, self.selected_format)
         )
 
+        for tog in (self.scan_toggle, self.exact_toggle, self.handwriting_toggle):
+            if tog.parent is not None:
+                self.fmt_card.remove_widget(tog)
+
         if self.selected_format == "pdf":
-            if self.handwriting_toggle.parent is not None:
-                self.fmt_card.remove_widget(self.handwriting_toggle)
-            if self.scan_toggle.parent is None:
-                self.fmt_card.add_widget(self.scan_toggle)
+            self.fmt_card.add_widget(self.scan_toggle)
         else:
-            if self.scan_toggle.parent is not None:
-                self.fmt_card.remove_widget(self.scan_toggle)
             self.handwriting_toggle.set_accent(meta["accent"])
-            if self.handwriting_toggle.parent is None:
-                self.fmt_card.add_widget(self.handwriting_toggle)
+            self.fmt_card.add_widget(self.exact_toggle)
+            self.fmt_card.add_widget(self.handwriting_toggle)
 
     def _apply_photos_ui(self):
         count = len(self.items)
@@ -2386,6 +2392,7 @@ class Photo2DocApp(App):
         self.btn_convert.disabled = busy or not self.items
         self.settings_row.disabled = busy
         self.scan_toggle.disabled = busy
+        self.exact_toggle.disabled = busy
         self.handwriting_toggle.disabled = busy
         for card in self.format_cards.values():
             card.disabled = busy
@@ -2417,8 +2424,6 @@ class Photo2DocApp(App):
         if self.btn_open_result.parent is not None:
             self.status_card.remove_widget(self.btn_open_result)
 
-    # ---------- Конвертация ----------
-
     def start_conversion(self):
         if self.is_busy:
             return
@@ -2438,7 +2443,14 @@ class Photo2DocApp(App):
             if not self.auth_token:
                 self.open_login_popup("Для Word и Excel войди через Telegram-бот.")
                 return
-            self._run_server(fmt, files, fallback_dir, opts, self.handwriting_enabled)
+            self._run_server(
+                fmt,
+                files,
+                fallback_dir,
+                opts,
+                self.handwriting_enabled,
+                self.exact_layout_enabled,
+            )
 
     def _run_pdf(
         self, files: list[str], fallback_dir: str, opts: dict, scan_filter: bool
@@ -2483,16 +2495,21 @@ class Photo2DocApp(App):
         fallback_dir: str,
         opts: dict,
         handwriting: bool,
+        exact_layout: bool,
     ):
         token = self.auth_token
         self.set_busy(True)
-        mode_txt = ", рукописный" if handwriting else ""
-        self.set_status(
-            f"Отправляю {len(files)} фото на разбор ({fmt.upper()}{mode_txt})..."
-        )
+        tags = [fmt.upper()]
+        if exact_layout:
+            tags.append("макет")
+        if handwriting:
+            tags.append("рукописный")
+        self.set_status(f"Отправляю {len(files)} фото ({', '.join(tags)})...")
 
-        max_side = 2000 if handwriting else 1400
-        quality = 88 if handwriting else 82
+        if handwriting or exact_layout:
+            max_side, quality = 2000, 88
+        else:
+            max_side, quality = 1400, 82
 
         def task():
             try:
@@ -2515,6 +2532,7 @@ class Photo2DocApp(App):
                         "fmt": fmt,
                         "options": json.dumps(opts, ensure_ascii=False),
                         "handwriting": "1" if handwriting else "0",
+                        "layout_mode": "exact" if exact_layout else "simple",
                     },
                     files=payload,
                     timeout=(10, 130),
