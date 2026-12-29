@@ -85,6 +85,11 @@ PAPER_ITEMS = [
     ("A4", "A4"),
     ("Letter", "Letter"),
 ]
+COMMA_ITEMS = [
+    ("auto", "Авто"),
+    ("thousands", "Тысячи"),
+    ("decimal", "Дробь"),
+]
 MARGIN_PRESETS = [
     ("Стандарт РФ", (2.0, 2.0, 3.0, 1.5)),
     ("Узкие", (1.0, 1.0, 1.0, 1.0)),
@@ -104,6 +109,7 @@ DEFAULT_OPTIONS = {
     "margin_right": 1.5,
     "orientation": "auto",
     "paper_size": "A4",
+    "comma_mode": "auto",
     "page_numbers": True,
     "table_borders": True,
     "table_header": True,
@@ -216,7 +222,9 @@ def format_summary(opts: dict, fmt: str) -> str:
     if fmt == "pdf":
         return f"{opts['paper_size']} • {orient} • Поля {margins}"
     if fmt == "xlsx":
-        return f"{opts['font_name']} • {opts['font_size']} pt • {opts['paper_size']} • {orient}"
+        comma_map = {"auto": "", "thousands": " • Тысячи", "decimal": " • Дробь"}
+        extra = comma_map.get(opts.get("comma_mode", "auto"), "")
+        return f"{opts['font_name']} • {opts['font_size']} pt • {orient}{extra}"
     return (
         f"{opts['font_name']} • {opts['font_size']} pt • "
         f"Инт. {opts['line_spacing']} • {orient} • Поля {margins}"
@@ -251,7 +259,6 @@ def load_rgb_image(path: str, max_side: int) -> PILImage.Image:
 
 
 def enhance_document_scan(img: PILImage.Image) -> PILImage.Image:
-    """Мягкое выравнивание освещения: белый фон, но сохраняет линии сетки и бледный текст."""
     gray = img.convert("L")
     small = gray.copy()
     small.thumbnail((120, 120))
@@ -1989,6 +1996,46 @@ class Photo2DocApp(App):
             paper_row.add_widget(chip)
         body.add_widget(paper_row)
 
+        body.add_widget(_section_title("Запятая перед 3 цифрами (Excel)"))
+        comma_hint = Label(
+            text="30,840 -> Тысячи (30 840) или Дробь (30,840). 0,375 всегда дробь.",
+            font_size=sp(11),
+            color=TEXT_MUTED,
+            halign="left",
+            valign="middle",
+            size_hint_y=None,
+            height=dp(30),
+        )
+        comma_hint.bind(
+            width=lambda inst, w: setattr(inst, "text_size", (max(1, w), None)),
+            texture_size=lambda inst, ts: setattr(
+                inst, "height", max(dp(18), ts[1] + dp(4))
+            ),
+        )
+        body.add_widget(comma_hint)
+
+        comma_row = BoxLayout(
+            orientation="horizontal", spacing=dp(6), size_hint_y=None, height=dp(38)
+        )
+        comma_chips = {}
+
+        def set_comma(val):
+            draft["comma_mode"] = val
+            for k, c in comma_chips.items():
+                c.set_active(k == val)
+
+        for key, label in COMMA_ITEMS:
+            chip = ChipButton(
+                label,
+                active=(draft.get("comma_mode", "auto") == key),
+                accent=FORMAT_META["xlsx"]["accent"],
+                font_size=11.5,
+            )
+            chip.bind(on_release=lambda *_, k=key: set_comma(k))
+            comma_chips[key] = chip
+            comma_row.add_widget(chip)
+        body.add_widget(comma_row)
+
         body.add_widget(_section_title("Дополнительно"))
         tog_pages = OptionToggle(
             "Нумерация страниц (Word)",
@@ -2065,6 +2112,7 @@ class Photo2DocApp(App):
             apply_margin_preset((2.0, 2.0, 3.0, 1.5))
             set_orient(draft["orientation"])
             set_paper(draft["paper_size"])
+            set_comma(draft["comma_mode"])
             tog_pages.set_value(draft["page_numbers"])
             tog_borders.set_value(draft["table_borders"])
             tog_header.set_value(draft["table_header"])
