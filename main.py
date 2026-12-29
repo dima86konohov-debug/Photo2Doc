@@ -251,10 +251,11 @@ def load_rgb_image(path: str, max_side: int) -> PILImage.Image:
 
 
 def enhance_document_scan(img: PILImage.Image) -> PILImage.Image:
+    """Мягкое выравнивание освещения: белый фон, но сохраняет линии сетки и бледный текст."""
     gray = img.convert("L")
     small = gray.copy()
-    small.thumbnail((160, 160))
-    small = small.filter(ImageFilter.GaussianBlur(radius=8))
+    small.thumbnail((120, 120))
+    small = small.filter(ImageFilter.GaussianBlur(radius=10))
     resample = (
         PILImage.Resampling.BILINEAR
         if hasattr(PILImage, "Resampling")
@@ -262,16 +263,21 @@ def enhance_document_scan(img: PILImage.Image) -> PILImage.Image:
     )
     bg = small.resize(gray.size, resample)
 
+    black_pt = 130
+    white_pt = 238
+    span = float(white_pt - black_pt)
     lut = []
     for b in range(256):
-        denom = max(32, b)
+        denom = max(40, b)
         row = bytearray(256)
         for p in range(256):
-            v = min(255, (p * 255) // denom)
-            if v >= 224:
+            norm = min(255, (p * 255) // denom)
+            if norm >= white_pt:
                 v = 255
+            elif norm <= black_pt:
+                v = 0
             else:
-                v = int(((v / 224.0) ** 1.18) * 255)
+                v = int((norm - black_pt) * 255.0 / span)
             row[p] = v
         lut.append(row)
 
@@ -283,7 +289,7 @@ def enhance_document_scan(img: PILImage.Image) -> PILImage.Image:
 
     cleaned = PILImage.frombytes("L", gray.size, bytes(out))
     cleaned = cleaned.filter(
-        ImageFilter.UnsharpMask(radius=1.0, percent=110, threshold=4)
+        ImageFilter.UnsharpMask(radius=1.0, percent=130, threshold=2)
     )
     result = cleaned.convert("RGB")
 
@@ -1523,7 +1529,7 @@ class Photo2DocApp(App):
                     on_done(None, f"Ошибка сервера ({resp.status_code})")
         except Exception as e:
             if on_done:
-                on_done(None, f"Нет связи: {e}")
+                on_done(None, f"Нет связи: {type(e).__name__}")
 
     @mainthread
     def _clear_auth_local_ui(self):
@@ -1668,7 +1674,7 @@ class Photo2DocApp(App):
                             success=True,
                         )
                 except Exception as e:
-                    set_login_state(False, f"Нет связи с сервером: {e}")
+                    set_login_state(False, f"Нет связи: {type(e).__name__}: {str(e)[:80]}")
 
             threading.Thread(target=task, daemon=True).start()
 
@@ -2582,8 +2588,11 @@ class Photo2DocApp(App):
                 self._show_open_button(uri, fmt)
             except requests.exceptions.Timeout:
                 self.set_status("Таймаут: сервер не ответил вовремя.", error=True)
-            except requests.exceptions.ConnectionError:
-                self.set_status("Нет связи с сервером.", error=True)
+            except requests.exceptions.ConnectionError as e:
+                self.set_status(
+                    f"Нет связи с сервером:\n{type(e).__name__}: {str(e)[:120]}",
+                    error=True,
+                )
             except Exception as e:
                 self.set_status(f"Ошибка: {e}", error=True)
             finally:
