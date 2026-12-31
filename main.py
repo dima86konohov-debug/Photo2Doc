@@ -1,6 +1,7 @@
 import io
 import json
 import os
+import subprocess
 import threading
 import traceback
 import uuid
@@ -26,13 +27,14 @@ from kivy.uix.textinput import TextInput
 from kivy.uix.widget import Widget
 from kivy.utils import platform
 from PIL import Image as PILImage
-from PIL import ImageFilter, ImageOps
+from PIL import ImageChops, ImageFilter, ImageOps
 
 API_BASE_URL = "https://photo2dock-dima86.mia0.amvera.tech"
 TG_BOT_USERNAME = "phototodoc_bot"
 
 REQ_PICK_IMAGES = 1001
 REQ_CAPTURE_CAMERA = 1002
+MAX_HISTORY_ITEMS = 10
 
 MIME_MAP = {
     "pdf": "application/pdf",
@@ -259,10 +261,11 @@ def load_rgb_image(path: str, max_side: int) -> PILImage.Image:
 
 
 def enhance_document_scan(img: PILImage.Image) -> PILImage.Image:
+    """Быстрая C-уровневая нормализация освещения и повышение чёткости без цикла в Python."""
     gray = img.convert("L")
     small = gray.copy()
     small.thumbnail((120, 120))
-    small = small.filter(ImageFilter.GaussianBlur(radius=10))
+    small = small.filter(ImageFilter.GaussianBlur(radius=8))
     resample = (
         PILImage.Resampling.BILINEAR
         if hasattr(PILImage, "Resampling")
@@ -270,39 +273,26 @@ def enhance_document_scan(img: PILImage.Image) -> PILImage.Image:
     )
     bg = small.resize(gray.size, resample)
 
-    black_pt = 130
-    white_pt = 238
+    inv_bg = ImageOps.invert(bg)
+    norm = ImageChops.add(gray, inv_bg)
+
+    black_pt, white_pt = 150, 236
     span = float(white_pt - black_pt)
-    lut = []
-    for b in range(256):
-        denom = max(40, b)
-        row = bytearray(256)
-        for p in range(256):
-            norm = min(255, (p * 255) // denom)
-            if norm >= white_pt:
-                v = 255
-            elif norm <= black_pt:
-                v = 0
-            else:
-                v = int((norm - black_pt) * 255.0 / span)
-            row[p] = v
-        lut.append(row)
-
-    g_bytes = gray.tobytes()
-    b_bytes = bg.tobytes()
-    out = bytearray(len(g_bytes))
-    for i, (p, b) in enumerate(zip(g_bytes, b_bytes)):
-        out[i] = lut[b][p]
-
-    cleaned = PILImage.frombytes("L", gray.size, bytes(out))
+    lut = [
+        0 if v <= black_pt else (255 if v >= white_pt else int((v - black_pt) * 255.0 / span))
+        for v in range(256)
+    ]
+    cleaned = norm.point(lut)
     cleaned = cleaned.filter(
-        ImageFilter.UnsharpMask(radius=1.0, percent=130, threshold=2)
+        ImageFilter.UnsharpMask(radius=1.0, percent=135, threshold=2)
     )
     result = cleaned.convert("RGB")
 
     gray.close()
     small.close()
     bg.close()
+    inv_bg.close()
+    norm.close()
     cleaned.close()
     return result
 
@@ -387,6 +377,7 @@ def make_android_chooser(intent, title_text: str):
 
 
 def save_output(data: bytes, filename: str, fmt: str, fallback_dir: str):
+    """Сохраняет файл. Возвращает (display_path, abs_path_or_empty, uri_str_or_empty)."""
     mime = MIME_MAP.get(fmt, "application/octet-stream")
 
     if platform == "android":
@@ -417,7 +408,7 @@ def save_output(data: bytes, filename: str, fmt: str, fallback_dir: str):
                             out_stream.flush()
                         finally:
                             out_stream.close()
-                        return f"Загрузки/Photo2Doc/{filename}", uri
+                        return f"Загрузки/Photo2Doc/{filename}", "", str(uri.toString())
         except Exception:
             pass
 
@@ -440,7 +431,7 @@ def save_output(data: bytes, filename: str, fmt: str, fallback_dir: str):
             os.makedirs(directory, exist_ok=True)
             with open(out_path, "wb") as f:
                 f.write(data)
-            return out_path, None
+            return out_path, out_path, ""
         except (PermissionError, OSError) as e:
             last_err = e
             if os.path.exists(out_path):
@@ -449,6 +440,71 @@ def save_output(data: bytes, filename: str, fmt: str, fallback_dir: str):
                 except OSError:
                     pass
     raise last_err or OSError("Не удалось сохранить файл")
+
+
+def open_document_entry(entry: dict) -> tuple[bool, str]:
+    """Открывает конкретный документ по uri_str или abs_path. Возвращает (ok, err_msg)."""
+    fmt = str(entry.get("fmt", "")).lower()
+    mime = MIME_MAP.get(fmt, "*/*")
+    uri_str = str(entry.get("uri_str") or "").strip()
+    abs_path = str(entry.get("abs_path") or "").strip()
+
+    if platform == "android":
+        from jnius import autoclass, cast
+
+        PythonActivity = autoclass("org.kivy.android.PythonActivity")
+        Intent = autoclass("android.content.Intent")
+        Uri = autoclass("android.net.Uri")
+        JavaString = autoclass("java.lang.String")
+        activity = cast("android.app.Activity", PythonActivity.mActivity)
+        resolver = activity.getContentResolver()
+
+        if uri_str:
+            try:
+                uri = Uri.parse(JavaString(uri_str))
+                # Быстрая проверка, что файл не был удалён пользователем
+                stream = resolver.openInputStream(uri)
+                if stream is None:
+                    return False, "Файл не найден (возможно, он удалён из Загрузок)."
+                stream.close()
+
+                intent = Intent(Intent.ACTION_VIEW)
+                intent.setDataAndType(uri, JavaString(mime))
+                # Флаги заставляют Word/WPS открыть НОВЫЙ документ, а не поднимать старую вкладку
+                flags = (
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION
+                    | Intent.FLAG_ACTIVITY_NEW_TASK
+                    | Intent.FLAG_ACTIVITY_CLEAR_TOP
+                    | Intent.FLAG_ACTIVITY_MULTIPLE_TASK
+                )
+                intent.addFlags(flags)
+                chooser = make_android_chooser(intent, "Открыть документ")
+                chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                activity.startActivity(chooser)
+                return True, ""
+            except Exception as e:
+                return False, f"Не удалось открыть файл: {e}"
+
+        if abs_path:
+            if not os.path.isfile(abs_path):
+                return False, "Файл не найден (возможно, он удалён)."
+            return False, f"Открой вручную из папки:\n{abs_path}"
+
+        return False, "Ссылка на файл недоступна."
+
+    # Desktop (Windows / macOS / Linux)
+    if abs_path and os.path.isfile(abs_path):
+        try:
+            if hasattr(os, "startfile"):
+                os.startfile(abs_path)
+            elif platform == "macosx":
+                subprocess.Popen(["open", abs_path])
+            else:
+                subprocess.Popen(["xdg-open", abs_path])
+            return True, ""
+        except Exception as e:
+            return False, f"Не удалось открыть файл: {e}"
+    return False, "Файл не найден на диске."
 
 
 def copy_uri_to_file(uri, cache_dir: str) -> str:
@@ -582,6 +638,42 @@ class PillButton(ButtonBehavior, RoundedBox):
         else:
             self.set_style(bg_color=self._base_bg, border_color=self._base_border)
             self.label.color = self._base_text_color
+
+
+class TabButton(ButtonBehavior, RoundedBox):
+    def __init__(self, text="", active=False, **kwargs):
+        super().__init__(
+            bg_color=CARD_INNER,
+            border_color=BORDER_SUBTLE,
+            border_width=1.0,
+            radius=12,
+            padding=[dp(8), dp(6), dp(8), dp(6)],
+            **kwargs,
+        )
+        self.label = Label(
+            text=text,
+            font_size=sp(13.5),
+            bold=active,
+            color=TEXT_PRIMARY if active else TEXT_MUTED,
+            halign="center",
+            valign="middle",
+        )
+        self.label.bind(size=self.label.setter("text_size"))
+        self.add_widget(self.label)
+        self.set_active(active)
+
+    def set_text(self, text: str):
+        self.label.text = text
+
+    def set_active(self, active: bool):
+        if active:
+            self.set_style(bg_color=BTN_PRIMARY, border_color=BTN_PRIMARY, border_width=1.0)
+            self.label.color = (1, 1, 1, 1)
+            self.label.bold = True
+        else:
+            self.set_style(bg_color=CARD_BG, border_color=BORDER_SUBTLE, border_width=1.0)
+            self.label.color = TEXT_MUTED
+            self.label.bold = False
 
 
 class ChipButton(ButtonBehavior, RoundedBox):
@@ -1050,6 +1142,104 @@ class SettingsSummaryRow(ButtonBehavior, RoundedBox):
         self.summary_lbl.text = text
 
 
+class ClickableBox(ButtonBehavior, BoxLayout):
+    pass
+
+
+class HistoryCard(RoundedBox):
+    def __init__(self, entry: dict, on_open, on_delete, **kwargs):
+        fmt = str(entry.get("fmt", "pdf")).lower()
+        accent = FORMAT_META.get(fmt, FORMAT_META["pdf"])["accent"]
+        super().__init__(
+            orientation="horizontal",
+            bg_color=CARD_INNER,
+            border_color=BORDER_SUBTLE,
+            border_width=1.0,
+            radius=12,
+            padding=[dp(10), dp(10), dp(10), dp(10)],
+            spacing=dp(10),
+            size_hint_y=None,
+            height=dp(72),
+            **kwargs,
+        )
+
+        # Левая кликабельная область (без конфликта с кнопкой удаления справа)
+        tap_area = ClickableBox(orientation="horizontal", spacing=dp(10))
+        tap_area.bind(on_release=lambda *_: on_open(entry))
+
+        badge = RoundedBox(
+            bg_color=(accent[0] * 0.25 + 0.06, accent[1] * 0.25 + 0.06, accent[2] * 0.25 + 0.08, 1),
+            border_color=accent,
+            border_width=1.2,
+            radius=10,
+            size_hint=(None, None),
+            size=(dp(52), dp(46)),
+            pos_hint={"center_y": 0.5},
+        )
+        badge_lbl = Label(
+            text=fmt.upper(),
+            font_size=sp(11.5),
+            bold=True,
+            color=(1, 1, 1, 1),
+            halign="center",
+            valign="middle",
+        )
+        badge_lbl.bind(size=badge_lbl.setter("text_size"))
+        badge.add_widget(badge_lbl)
+        tap_area.add_widget(badge)
+
+        info_box = BoxLayout(
+            orientation="vertical",
+            spacing=dp(2),
+            size_hint_y=None,
+            pos_hint={"center_y": 0.5},
+        )
+        info_box.bind(minimum_height=info_box.setter("height"))
+
+        name_lbl = Label(
+            text=str(entry.get("filename", "document")),
+            font_size=sp(13),
+            bold=True,
+            color=TEXT_PRIMARY,
+            halign="left",
+            valign="middle",
+            size_hint_y=None,
+            height=dp(20),
+            shorten=True,
+            shorten_from="right",
+        )
+        name_lbl.bind(width=lambda inst, w: setattr(inst, "text_size", (max(1, w), None)))
+
+        meta_parts = [str(entry.get("created_at", ""))]
+        pages = int(entry.get("pages", 1) or 1)
+        meta_parts.append(f"{pages} стр.")
+        tags = str(entry.get("tags", "")).strip()
+        if tags:
+            meta_parts.append(tags)
+
+        meta_lbl = Label(
+            text=" • ".join(p for p in meta_parts if p),
+            font_size=sp(11),
+            color=TEXT_MUTED,
+            halign="left",
+            valign="middle",
+            size_hint_y=None,
+            height=dp(18),
+        )
+        meta_lbl.bind(width=lambda inst, w: setattr(inst, "text_size", (max(1, w), None)))
+
+        info_box.add_widget(name_lbl)
+        info_box.add_widget(meta_lbl)
+        tap_area.add_widget(info_box)
+        self.add_widget(tap_area)
+
+        del_wrap = BoxLayout(size_hint=(None, 1), width=dp(28))
+        del_btn = DeleteBadge(pos_hint={"center_y": 0.5})
+        del_btn.bind(on_release=lambda *_: on_delete(entry.get("id", "")))
+        del_wrap.add_widget(del_btn)
+        self.add_widget(del_wrap)
+
+
 class ThumbCard(FloatLayout):
     def __init__(self, index: int, thumb_path: str, on_remove, **kwargs):
         super().__init__(size_hint=(None, None), size=(dp(112), dp(148)), **kwargs)
@@ -1097,8 +1287,7 @@ def _section_title(text: str) -> Label:
     )
     lbl.bind(size=lbl.setter("text_size"))
     return lbl
-
-
+    
 class Photo2DocApp(App):
     def build(self):
         try:
@@ -1108,11 +1297,31 @@ class Photo2DocApp(App):
             save_crash_log(err)
             return build_error_widget(err)
 
+    def on_pause(self):
+        # Возвращаем True, чтобы Android не убивал приложение при сворачивании
+        self._save_draft_photos()
+        self._save_history()
+        return True
+
+    def on_resume(self):
+        if getattr(self, "auth_token", ""):
+            threading.Thread(target=self._refresh_me_bg, daemon=True).start()
+
+    def on_stop(self):
+        self._save_draft_photos()
+        self._save_history()
+
     def _settings_path(self) -> str:
         return os.path.join(self.user_data_dir, "format_settings.json")
 
     def _auth_path(self) -> str:
         return os.path.join(self.user_data_dir, "auth.json")
+
+    def _history_path(self) -> str:
+        return os.path.join(self.user_data_dir, "history.json")
+
+    def _draft_path(self) -> str:
+        return os.path.join(self.user_data_dir, "draft_photos.json")
 
     def _load_auth(self):
         try:
@@ -1144,6 +1353,77 @@ class Photo2DocApp(App):
         except OSError:
             pass
         self._apply_auth_pill()
+
+    def _load_history(self) -> list:
+        try:
+            p = self._history_path()
+            if os.path.isfile(p):
+                with open(p, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                if isinstance(data, list):
+                    return [e for e in data if isinstance(e, dict)][:MAX_HISTORY_ITEMS]
+        except Exception:
+            pass
+        return []
+
+    def _save_history(self):
+        try:
+            os.makedirs(self.user_data_dir, exist_ok=True)
+            with open(self._history_path(), "w", encoding="utf-8") as f:
+                json.dump(
+                    self.history_items[:MAX_HISTORY_ITEMS],
+                    f,
+                    ensure_ascii=False,
+                    indent=2,
+                )
+        except Exception:
+            pass
+
+    def _load_draft_photos(self) -> list:
+        try:
+            p = self._draft_path()
+            if os.path.isfile(p):
+                with open(p, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                if isinstance(data, list):
+                    valid = []
+                    for item in data:
+                        if not isinstance(item, dict):
+                            continue
+                        src = str(item.get("path") or "")
+                        th = str(item.get("thumb") or "")
+                        if src and th and os.path.isfile(src) and os.path.isfile(th):
+                            valid.append({"path": src, "thumb": th})
+                    return valid
+        except Exception:
+            pass
+        return []
+
+    def _save_draft_photos(self):
+        try:
+            os.makedirs(self.user_data_dir, exist_ok=True)
+            with open(self._draft_path(), "w", encoding="utf-8") as f:
+                json.dump(self.items, f, ensure_ascii=False)
+        except Exception:
+            pass
+
+    def _remove_item_files(self, item: dict):
+        thumb = str(item.get("thumb") or "")
+        if thumb and os.path.isfile(thumb):
+            try:
+                os.remove(thumb)
+            except OSError:
+                pass
+        # Удаляем исходник ТОЛЬКО если это наша копия внутри cache_dir
+        src = str(item.get("path") or "")
+        if src and self.cache_dir:
+            try:
+                abs_src = os.path.abspath(src)
+                abs_cache = os.path.abspath(self.cache_dir)
+                if abs_src.startswith(abs_cache + os.sep) and os.path.isfile(abs_src):
+                    os.remove(abs_src)
+            except OSError:
+                pass
 
     def _load_prefs(self):
         opts = dict(DEFAULT_OPTIONS)
@@ -1185,8 +1465,13 @@ class Photo2DocApp(App):
 
     def _build_ui(self):
         self.title = "Photo2Doc"
-        self.items: list[dict] = []
+        self.cache_dir = os.path.join(self.user_data_dir, "cache")
+        self.thumb_dir = os.path.join(self.user_data_dir, "thumbs")
+
+        self.items: list[dict] = self._load_draft_photos()
+        self.history_items: list[dict] = self._load_history()
         self.selected_format = "pdf"
+        self.active_tab = "create"
         (
             self.fmt_options,
             self.handwriting_enabled,
@@ -1195,28 +1480,25 @@ class Photo2DocApp(App):
         ) = self._load_prefs()
         self.auth_token, self.auth_user = self._load_auth()
         self.is_busy = False
-        self.last_saved_uri = None
-        self.last_saved_fmt = None
+        self.last_saved_entry: dict | None = self.history_items[0] if self.history_items else None
         self._pending_camera_uri = None
         self._activity_bound = False
         self._active_auth_popup = None
-
-        self.cache_dir = os.path.join(self.user_data_dir, "cache")
-        self.thumb_dir = os.path.join(self.user_data_dir, "thumbs")
 
         if platform == "android":
             self._bind_android_activity()
 
         scroll = ScrollView(do_scroll_x=False, bar_width=dp(3))
-        root = BoxLayout(
+        self.root_box = BoxLayout(
             orientation="vertical",
             padding=[dp(16), dp(20), dp(16), dp(24)],
             spacing=dp(14),
             size_hint_y=None,
         )
-        root.bind(minimum_height=root.setter("height"))
-        scroll.add_widget(root)
+        self.root_box.bind(minimum_height=self.root_box.setter("height"))
+        scroll.add_widget(self.root_box)
 
+        # Заголовок
         header = BoxLayout(orientation="vertical", size_hint_y=None, spacing=dp(4))
         header.bind(minimum_height=header.setter("height"))
 
@@ -1255,16 +1537,39 @@ class Photo2DocApp(App):
             halign="left",
             valign="top",
             size_hint_y=None,
-            height=dp(36),
+            height=dp(30),
         )
         subtitle_lbl.bind(
             size=lambda inst, val: setattr(inst, "text_size", (max(1, val[0]), None)),
             texture_size=lambda inst, val: setattr(
-                inst, "height", max(dp(22), val[1] + dp(4))
+                inst, "height", max(dp(20), val[1] + dp(4))
             ),
         )
         header.add_widget(subtitle_lbl)
-        root.add_widget(header)
+        self.root_box.add_widget(header)
+
+        # Переключатель вкладок: Создать | История
+        tabs_row = BoxLayout(
+            orientation="horizontal", spacing=dp(8), size_hint_y=None, height=dp(42)
+        )
+        self.btn_tab_create = TabButton("Создать", active=True)
+        self.btn_tab_history = TabButton(self._history_tab_title(), active=False)
+        self.btn_tab_create.bind(on_release=lambda *_: self._switch_tab("create"))
+        self.btn_tab_history.bind(on_release=lambda *_: self._switch_tab("history"))
+        tabs_row.add_widget(self.btn_tab_create)
+        tabs_row.add_widget(self.btn_tab_history)
+        self.root_box.add_widget(tabs_row)
+
+        # Контейнер активной вкладки
+        self.content_area = BoxLayout(orientation="vertical", size_hint_y=None)
+        self.content_area.bind(minimum_height=self.content_area.setter("height"))
+        self.root_box.add_widget(self.content_area)
+
+        # ===== ВКЛАДКА 1: СОЗДАТЬ =====
+        self.create_box = BoxLayout(
+            orientation="vertical", spacing=dp(14), size_hint_y=None
+        )
+        self.create_box.bind(minimum_height=self.create_box.setter("height"))
 
         photos_card = RoundedBox(
             orientation="vertical",
@@ -1361,7 +1666,7 @@ class Photo2DocApp(App):
         src_row.add_widget(self.btn_camera)
         src_row.add_widget(self.btn_gallery)
         photos_card.add_widget(src_row)
-        root.add_widget(photos_card)
+        self.create_box.add_widget(photos_card)
 
         self.fmt_card = RoundedBox(
             orientation="vertical",
@@ -1419,7 +1724,7 @@ class Photo2DocApp(App):
             highlight_border=True,
             on_toggle=self._set_handwriting,
         )
-        root.add_widget(self.fmt_card)
+        self.create_box.add_widget(self.fmt_card)
 
         self.btn_convert = PillButton(
             text="Создать PDF",
@@ -1430,7 +1735,7 @@ class Photo2DocApp(App):
             height=dp(56),
         )
         self.btn_convert.bind(on_release=lambda *_: self.start_conversion())
-        root.add_widget(self.btn_convert)
+        self.create_box.add_widget(self.btn_convert)
 
         self.status_card = RoundedBox(
             orientation="vertical",
@@ -1458,7 +1763,7 @@ class Photo2DocApp(App):
         self.status_card.add_widget(self.status_lbl)
 
         self.btn_open_result = PillButton(
-            text="Открыть готовый файл",
+            text="Открыть последний файл",
             bg_color=(0.18, 0.52, 0.90, 1),
             font_size=14,
             radius=12,
@@ -1466,16 +1771,139 @@ class Photo2DocApp(App):
             height=dp(44),
         )
         self.btn_open_result.bind(on_release=lambda *_: self.open_saved_file())
-        root.add_widget(self.status_card)
+        self.create_box.add_widget(self.status_card)
+
+        # ===== ВКЛАДКА 2: ИСТОРИЯ (10 последних документов) =====
+        self.history_box = RoundedBox(
+            orientation="vertical",
+            padding=dp(14),
+            spacing=dp(12),
+            size_hint_y=None,
+        )
+        self.history_box.bind(minimum_height=self.history_box.setter("height"))
+
+        hist_hdr = BoxLayout(
+            orientation="horizontal", size_hint_y=None, height=dp(32), spacing=dp(8)
+        )
+        hist_title = Label(
+            text="Последние документы (до 10)",
+            font_size=sp(15),
+            bold=True,
+            color=TEXT_PRIMARY,
+            halign="left",
+            valign="middle",
+        )
+        hist_title.bind(size=hist_title.setter("text_size"))
+        hist_hdr.add_widget(hist_title)
+
+        self.btn_clear_history = PillButton(
+            text="Очистить",
+            bg_color=CARD_INNER,
+            border_color=BORDER_SUBTLE,
+            text_color=TEXT_MUTED,
+            font_size=12,
+            bold=False,
+            radius=10,
+            size_hint=(None, None),
+            size=(dp(88), dp(30)),
+        )
+        self.btn_clear_history.bind(on_release=lambda *_: self.clear_history())
+        hist_hdr.add_widget(self.btn_clear_history)
+        self.history_box.add_widget(hist_hdr)
+
+        self.history_status_lbl = Label(
+            text="Нажми на документ, чтобы открыть его.",
+            font_size=sp(12),
+            color=TEXT_MUTED,
+            halign="left",
+            valign="middle",
+            size_hint_y=None,
+            height=dp(22),
+        )
+        self.history_status_lbl.bind(
+            size=lambda inst, val: setattr(inst, "text_size", (max(1, val[0]), None)),
+            texture_size=lambda inst, val: setattr(
+                inst, "height", max(dp(20), val[1] + dp(4))
+            ),
+        )
+        self.history_box.add_widget(self.history_status_lbl)
+
+        self.history_list_box = BoxLayout(
+            orientation="vertical", spacing=dp(10), size_hint_y=None
+        )
+        self.history_list_box.bind(
+            minimum_height=self.history_list_box.setter("height")
+        )
+        self.history_box.add_widget(self.history_list_box)
+
+        self.history_empty_box = RoundedBox(
+            bg_color=(0.075, 0.094, 0.130, 1),
+            border_color=(0.24, 0.29, 0.38, 1),
+            border_width=1.2,
+            radius=12,
+            padding=dp(18),
+            size_hint_y=None,
+            height=dp(120),
+        )
+        h_empty_lbl = Label(
+            text="История пока пуста.\nСозданные PDF, Word и Excel появятся здесь.",
+            font_size=sp(13),
+            color=TEXT_MUTED,
+            halign="center",
+            valign="middle",
+        )
+        h_empty_lbl.bind(size=h_empty_lbl.setter("text_size"))
+        self.history_empty_box.add_widget(h_empty_lbl)
+
+        self.content_area.add_widget(self.create_box)
 
         self._apply_auth_pill()
         self._apply_format_ui()
         self._apply_photos_ui()
+        self._refresh_history_ui()
+        if self.last_saved_entry is not None:
+            self._show_open_button(self.last_saved_entry)
+        if self.items:
+            self.set_status(f"Восстановлено фото из прошлой сессии: {len(self.items)}.")
 
         if self.auth_token:
             threading.Thread(target=self._refresh_me_bg, daemon=True).start()
 
         return scroll
+
+    def _history_tab_title(self) -> str:
+        cnt = len(self.history_items)
+        return f"История ({cnt})" if cnt else "История"
+
+    def _switch_tab(self, tab_name: str):
+        if tab_name == self.active_tab:
+            return
+        self.active_tab = tab_name
+        self.btn_tab_create.set_active(tab_name == "create")
+        self.btn_tab_history.set_active(tab_name == "history")
+        self.content_area.clear_widgets()
+        if tab_name == "history":
+            self._refresh_history_ui()
+            self.content_area.add_widget(self.history_box)
+        else:
+            self.content_area.add_widget(self.create_box)
+
+    @mainthread
+    def _refresh_history_ui(self):
+        self.btn_tab_history.set_text(self._history_tab_title())
+        self.btn_clear_history.disabled = len(self.history_items) == 0
+        self.history_list_box.clear_widgets()
+        if not self.history_items:
+            self.history_list_box.add_widget(self.history_empty_box)
+            return
+        for entry in self.history_items:
+            self.history_list_box.add_widget(
+                HistoryCard(
+                    entry,
+                    on_open=self._open_history_entry,
+                    on_delete=self.remove_history_entry,
+                )
+            )
 
     def _dismiss_auth_popup_sync(self):
         popup = self._active_auth_popup
@@ -1543,7 +1971,9 @@ class Photo2DocApp(App):
         self._clear_auth_local()
 
     @mainthread
-    def _update_user_ui(self, user: dict):
+    def _update_user_ui(self, user: dict, token: str | None = None):
+        if token is not None:
+            self.auth_token = token
         self.auth_user = user
         if self.auth_token:
             self._save_auth(self.auth_token, user)
@@ -1673,8 +2103,7 @@ class Photo2DocApp(App):
                             set_login_state(False, _extract_error_detail(resp))
                             return
                         data = resp.json()
-                        self.auth_token = data["token"]
-                        self._update_user_ui(data["user"])
+                        self._update_user_ui(data["user"], token=data["token"])
                         self._close_active_auth_popup()
                         self.set_status(
                             f"Вход выполнен! Баланс: {data['user']['credits']} кр.",
@@ -2129,7 +2558,7 @@ class Photo2DocApp(App):
         btn_reset.bind(on_release=do_reset)
         btn_save.bind(on_release=do_save)
         popup.open()
-
+        
     def _bind_android_activity(self):
         if self._activity_bound:
             return
@@ -2184,22 +2613,28 @@ class Photo2DocApp(App):
             pass
 
     def _ingest_android_uris(self, uris):
-        copied_paths = []
-        errors = 0
-        for uri in uris:
-            try:
-                copied_paths.append(copy_uri_to_file(uri, self.cache_dir))
-            except Exception:
-                errors += 1
+        # Синхронно блокируем UI и переносим копирование + превью в фон (без ANR)
+        self.is_busy = True
+        self._set_busy_widgets(True)
+        self.set_status("Загружаю фото и готовлю превью...")
 
-        if not copied_paths:
-            self.set_status("Не удалось загрузить выбранные фото.", error=True)
-            return
+        def task():
+            added = []
+            errors = 0
+            for uri in uris:
+                try:
+                    path = copy_uri_to_file(uri, self.cache_dir)
+                    thumb = create_thumbnail(path, self.thumb_dir)
+                    added.append({"path": path, "thumb": thumb})
+                except Exception:
+                    errors += 1
+            self._finish_add_items(added, errors)
 
-        self._add_paths_with_thumbs(copied_paths, errors)
+        threading.Thread(target=task, daemon=True).start()
 
     def _add_paths_with_thumbs(self, paths: list[str], initial_errors: int = 0):
-        self.set_busy(True)
+        self.is_busy = True
+        self._set_busy_widgets(True)
         self.set_status("Подготавливаю превью...")
 
         def task():
@@ -2218,6 +2653,8 @@ class Photo2DocApp(App):
     @mainthread
     def _finish_add_items(self, added: list[dict], errors: int):
         self.items.extend(added)
+        if added:
+            self._save_draft_photos()
         self.set_busy(False)
         self._apply_photos_ui()
         if added:
@@ -2232,7 +2669,9 @@ class Photo2DocApp(App):
     def remove_photo(self, idx: int):
         if self.is_busy or not (0 <= idx < len(self.items)):
             return
-        self.items.pop(idx)
+        removed = self.items.pop(idx)
+        self._remove_item_files(removed)
+        self._save_draft_photos()
         self._apply_photos_ui()
         self.set_status(f"Осталось фото: {len(self.items)}")
 
@@ -2240,8 +2679,10 @@ class Photo2DocApp(App):
     def clear_photos(self):
         if self.is_busy or not self.items:
             return
+        for item in self.items:
+            self._remove_item_files(item)
         self.items.clear()
-        self._hide_open_button()
+        self._save_draft_photos()
         self._apply_photos_ui()
         self.set_status("Список фото очищен.")
 
@@ -2340,24 +2781,80 @@ class Photo2DocApp(App):
         btn_ok.bind(on_release=confirm)
         popup.open()
 
+    def _record_history_entry(
+        self,
+        filename: str,
+        fmt: str,
+        display_path: str,
+        abs_path: str,
+        uri_str: str,
+        pages: int,
+        tags: str = "",
+    ) -> dict:
+        entry = {
+            "id": uuid.uuid4().hex[:12],
+            "filename": filename,
+            "fmt": fmt,
+            "display_path": display_path,
+            "abs_path": abs_path,
+            "uri_str": uri_str,
+            "pages": pages,
+            "tags": tags,
+            "created_at": datetime.now().strftime("%d.%m.%Y %H:%M"),
+        }
+        self._apply_new_history_entry(entry)
+        return entry
+
+    @mainthread
+    def _apply_new_history_entry(self, entry: dict):
+        self.history_items.insert(0, entry)
+        del self.history_items[MAX_HISTORY_ITEMS:]
+        self._save_history()
+        self.last_saved_entry = entry
+        self._show_open_button(entry)
+        self._refresh_history_ui()
+
+    def _open_history_entry(self, entry: dict):
+        ok, err = open_document_entry(entry)
+        if not ok and err:
+            self.history_status_lbl.color = (0.98, 0.45, 0.45, 1)
+            self.history_status_lbl.text = err
+            self.set_status(err, error=True)
+        else:
+            self.history_status_lbl.color = (0.45, 0.92, 0.68, 1)
+            self.history_status_lbl.text = f"Открыт: {entry.get('filename', '')}"
+
     def open_saved_file(self):
-        if platform != "android" or self.last_saved_uri is None:
+        if not self.last_saved_entry:
             return
-        try:
-            from jnius import autoclass, cast
+        ok, err = open_document_entry(self.last_saved_entry)
+        if not ok and err:
+            self.set_status(err, error=True)
 
-            PythonActivity = autoclass("org.kivy.android.PythonActivity")
-            Intent = autoclass("android.content.Intent")
+    @mainthread
+    def remove_history_entry(self, entry_id: str):
+        self.history_items = [e for e in self.history_items if e.get("id") != entry_id]
+        self._save_history()
+        self.last_saved_entry = self.history_items[0] if self.history_items else None
+        if self.last_saved_entry is None:
+            self._hide_open_button()
+        else:
+            self._show_open_button(self.last_saved_entry)
+        self._refresh_history_ui()
+        self.history_status_lbl.color = TEXT_MUTED
+        self.history_status_lbl.text = "Запись убрана из списка (файл в Загрузках сохранён)."
 
-            activity = cast("android.app.Activity", PythonActivity.mActivity)
-            mime = MIME_MAP.get(self.last_saved_fmt, "*/*")
-            intent = Intent(Intent.ACTION_VIEW)
-            intent.setDataAndType(self.last_saved_uri, mime)
-            intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            chooser = make_android_chooser(intent, "Открыть документ")
-            activity.startActivity(chooser)
-        except Exception as e:
-            self.set_status(f"Не удалось открыть файл: {e}", error=True)
+    @mainthread
+    def clear_history(self):
+        if not self.history_items:
+            return
+        self.history_items.clear()
+        self._save_history()
+        self.last_saved_entry = None
+        self._hide_open_button()
+        self._refresh_history_ui()
+        self.history_status_lbl.color = TEXT_MUTED
+        self.history_status_lbl.text = "История очищена (файлы в Загрузках сохранены)."
 
     def _set_scan_filter(self, enabled: bool):
         self.scan_filter_enabled = enabled
@@ -2437,8 +2934,7 @@ class Photo2DocApp(App):
             self.preview_container.add_widget(self.thumb_scroll)
 
     @mainthread
-    def set_busy(self, busy: bool):
-        self.is_busy = busy
+    def _set_busy_widgets(self, busy: bool):
         self.btn_camera.disabled = busy
         self.btn_gallery.disabled = busy
         self.btn_auth.disabled = busy
@@ -2450,6 +2946,11 @@ class Photo2DocApp(App):
         self.handwriting_toggle.disabled = busy
         for card in self.format_cards.values():
             card.disabled = busy
+
+    def set_busy(self, busy: bool):
+        # Выставляем флаг СИНХРОННО, чтобы исключить двойной тап до следующего кадра
+        self.is_busy = busy
+        self._set_busy_widgets(busy)
 
     @mainthread
     def set_status(self, text: str, error: bool = False, success: bool = False):
@@ -2465,16 +2966,18 @@ class Photo2DocApp(App):
             self.status_card.set_style(border_color=BORDER_SUBTLE)
 
     @mainthread
-    def _show_open_button(self, uri, fmt: str):
-        self.last_saved_uri = uri
-        self.last_saved_fmt = fmt
-        if uri is not None and self.btn_open_result.parent is None:
+    def _show_open_button(self, entry: dict):
+        self.last_saved_entry = entry
+        fname = str(entry.get("filename") or "")
+        self.btn_open_result.set_text(
+            f"Открыть: {fname}" if fname else "Открыть последний файл"
+        )
+        if self.btn_open_result.parent is None:
             self.status_card.add_widget(self.btn_open_result)
 
     @mainthread
     def _hide_open_button(self):
-        self.last_saved_uri = None
-        self.last_saved_fmt = None
+        self.last_saved_entry = None
         if self.btn_open_result.parent is not None:
             self.status_card.remove_widget(self.btn_open_result)
 
@@ -2486,17 +2989,21 @@ class Photo2DocApp(App):
             return
 
         fmt = self.selected_format
+        if fmt != "pdf" and not self.auth_token:
+            self.open_login_popup("Для Word и Excel войди через Telegram-бот.")
+            return
+
+        # Мгновенная синхронная блокировка до запуска потока (защита от двойного списания)
+        self.is_busy = True
+        self._set_busy_widgets(True)
+
         files = [item["path"] for item in self.items]
         fallback_dir = self.user_data_dir
         opts = dict(self.fmt_options)
 
-        self._hide_open_button()
         if fmt == "pdf":
             self._run_pdf(files, fallback_dir, opts, self.scan_filter_enabled)
         else:
-            if not self.auth_token:
-                self.open_login_popup("Для Word и Excel войди через Telegram-бот.")
-                return
             self._run_server(
                 fmt,
                 files,
@@ -2509,7 +3016,6 @@ class Photo2DocApp(App):
     def _run_pdf(
         self, files: list[str], fallback_dir: str, opts: dict, scan_filter: bool
     ):
-        self.set_busy(True)
         mode_txt = " (скан)" if scan_filter else " (оригинал)"
         self.set_status(
             f"Собираю PDF {opts['paper_size']} из {len(files)} фото{mode_txt}..."
@@ -2530,9 +3036,22 @@ class Photo2DocApp(App):
                     resolution=150.0,
                 )
                 out_name = f"scan_{datetime.now():%Y%m%d_%H%M%S}.pdf"
-                out_path, uri = save_output(buf.getvalue(), out_name, "pdf", fallback_dir)
-                self.set_status(f"PDF сохранён:\n{out_path}", success=True)
-                self._show_open_button(uri, "pdf")
+                display_path, abs_path, uri_str = save_output(
+                    buf.getvalue(), out_name, "pdf", fallback_dir
+                )
+                self._record_history_entry(
+                    filename=out_name,
+                    fmt="pdf",
+                    display_path=display_path,
+                    abs_path=abs_path,
+                    uri_str=uri_str,
+                    pages=len(files),
+                    tags="скан" if scan_filter else "оригинал",
+                )
+                self.set_status(
+                    f"PDF сохранён:\n{display_path}\nДоступен во вкладке «История».",
+                    success=True,
+                )
             except Exception as e:
                 self.set_status(f"Ошибка PDF: {e}", error=True)
             finally:
@@ -2552,18 +3071,27 @@ class Photo2DocApp(App):
         exact_layout: bool,
     ):
         token = self.auth_token
-        self.set_busy(True)
-        tags = [fmt.upper()]
+        request_id = uuid.uuid4().hex
+        tags_list = []
         if exact_layout:
-            tags.append("макет")
+            tags_list.append("макет")
         if handwriting:
-            tags.append("рукописный")
-        self.set_status(f"Отправляю {len(files)} фото ({', '.join(tags)})...")
+            tags_list.append("рукописный")
+        tags_str = ", ".join(tags_list)
+        label_tags = ", ".join([fmt.upper()] + tags_list)
+
+        self.set_status(f"Отправляю {len(files)} фото ({label_tags})...")
 
         if handwriting or exact_layout:
             max_side, quality = 2000, 88
         else:
             max_side, quality = 1400, 82
+
+        # Динамический таймаут: в exact-режиме сервер обрабатывает по 1 странице за раз
+        if exact_layout:
+            read_timeout = min(360, 110 + 75 * len(files))
+        else:
+            read_timeout = 130
 
         def task():
             try:
@@ -2587,9 +3115,10 @@ class Photo2DocApp(App):
                         "options": json.dumps(opts, ensure_ascii=False),
                         "handwriting": "1" if handwriting else "0",
                         "layout_mode": "exact" if exact_layout else "simple",
+                        "request_id": request_id,
                     },
                     files=payload,
-                    timeout=(10, 130),
+                    timeout=(12, read_timeout),
                 ) as resp:
                     if resp.status_code == 401:
                         self._clear_auth_local_ui()
@@ -2603,46 +3132,73 @@ class Photo2DocApp(App):
                         self._refresh_me_bg()
                         self.open_profile_popup(detail)
                         return
+                    if resp.status_code == 409:
+                        detail = _extract_error_detail(resp)
+                        self.set_status(detail, error=True)
+                        self._refresh_me_bg()
+                        return
                     if resp.status_code != 200:
                         detail = _extract_error_detail(resp)
                         self.set_status(
                             f"Ошибка сервера ({resp.status_code}):\n{detail}",
                             error=True,
                         )
+                        self._refresh_me_bg()
                         return
 
+                    credits_left_val = None
                     credits_hdr = resp.headers.get("X-Credits-Left")
                     if credits_hdr is not None and credits_hdr.isdigit():
+                        credits_left_val = int(credits_hdr)
                         updated_user = dict(self.auth_user or {})
-                        updated_user["credits"] = int(credits_hdr)
+                        updated_user["credits"] = credits_left_val
                         self._update_user_ui(updated_user)
 
                     ctype = resp.headers.get("Content-Type", "").lower()
                     content = resp.content
                     if not content or "text/html" in ctype:
                         self.set_status("Сервер вернул некорректный ответ.", error=True)
+                        self._refresh_me_bg()
                         return
 
                 out_name = f"scan_{datetime.now():%Y%m%d_%H%M%S}.{fmt}"
-                out_path, uri = save_output(content, out_name, fmt, fallback_dir)
+                display_path, abs_path, uri_str = save_output(
+                    content, out_name, fmt, fallback_dir
+                )
+                self._record_history_entry(
+                    filename=out_name,
+                    fmt=fmt,
+                    display_path=display_path,
+                    abs_path=abs_path,
+                    uri_str=uri_str,
+                    pages=len(files),
+                    tags=tags_str,
+                )
                 left_txt = (
-                    f"\nОсталось кредитов: {self.auth_user['credits']}"
-                    if self.auth_user and "credits" in self.auth_user
+                    f"\nОсталось кредитов: {credits_left_val}"
+                    if credits_left_val is not None
                     else ""
                 )
                 self.set_status(
-                    f"Готово! Сохранено:\n{out_path}{left_txt}", success=True
+                    f"Готово! Сохранено:\n{display_path}{left_txt}\n"
+                    "Файл также добавлен во вкладку «История».",
+                    success=True,
                 )
-                self._show_open_button(uri, fmt)
             except requests.exceptions.Timeout:
-                self.set_status("Таймаут: сервер не ответил вовремя.", error=True)
+                self.set_status(
+                    "Таймаут: сервер не ответил вовремя. Проверяю баланс...",
+                    error=True,
+                )
+                self._refresh_me_bg()
             except requests.exceptions.ConnectionError as e:
                 self.set_status(
                     f"Нет связи с сервером:\n{type(e).__name__}: {str(e)[:120]}",
                     error=True,
                 )
+                self._refresh_me_bg()
             except Exception as e:
                 self.set_status(f"Ошибка: {e}", error=True)
+                self._refresh_me_bg()
             finally:
                 self.set_busy(False)
 
