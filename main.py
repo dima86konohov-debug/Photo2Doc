@@ -3,6 +3,7 @@ import json
 import os
 import subprocess
 import threading
+import time
 import traceback
 import uuid
 import webbrowser
@@ -35,6 +36,8 @@ TG_BOT_USERNAME = "phototodoc_bot"
 REQ_PICK_IMAGES = 1001
 REQ_CAPTURE_CAMERA = 1002
 MAX_HISTORY_ITEMS = 10
+MAX_SERVER_PHOTOS_SIMPLE = 10
+MAX_SERVER_PHOTOS_EXACT = 5
 
 MIME_MAP = {
     "pdf": "application/pdf",
@@ -1306,6 +1309,10 @@ class Photo2DocApp(App):
     def on_resume(self):
         if getattr(self, "auth_token", ""):
             threading.Thread(target=self._refresh_me_bg, daemon=True).start()
+            if not getattr(self, "is_busy", False):
+                pending = self._load_pending_job()
+                if pending and pending.get("job_id"):
+                    self._resume_pending_job(pending)
 
     def on_stop(self):
         self._save_draft_photos()
@@ -1322,6 +1329,41 @@ class Photo2DocApp(App):
 
     def _draft_path(self) -> str:
         return os.path.join(self.user_data_dir, "draft_photos.json")
+
+    def _pending_job_path(self) -> str:
+        return os.path.join(self.user_data_dir, "pending_job.json")
+
+    def _load_pending_job(self):
+        try:
+            p = self._pending_job_path()
+            if os.path.isfile(p):
+                with open(p, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                if isinstance(data, dict) and data.get("job_id"):
+                    created_at = float(data.get("created_at") or 0.0)
+                    if created_at and (time.time() - created_at) > 1800.0:
+                        self._clear_pending_job()
+                        return None
+                    return data
+        except Exception:
+            pass
+        return None
+
+    def _save_pending_job(self, data: dict):
+        try:
+            os.makedirs(self.user_data_dir, exist_ok=True)
+            with open(self._pending_job_path(), "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False)
+        except Exception:
+            pass
+
+    def _clear_pending_job(self):
+        try:
+            p = self._pending_job_path()
+            if os.path.exists(p):
+                os.remove(p)
+        except OSError:
+            pass
 
     def _load_auth(self):
         try:
@@ -1346,6 +1388,7 @@ class Photo2DocApp(App):
     def _clear_auth_local(self):
         self.auth_token = ""
         self.auth_user = None
+        self._clear_pending_job()
         try:
             p = self._auth_path()
             if os.path.exists(p):
@@ -1868,6 +1911,9 @@ class Photo2DocApp(App):
 
         if self.auth_token:
             threading.Thread(target=self._refresh_me_bg, daemon=True).start()
+            pending = self._load_pending_job()
+            if pending and pending.get("job_id"):
+                self._resume_pending_job(pending)
 
         return scroll
 
@@ -1977,6 +2023,15 @@ class Photo2DocApp(App):
         self.auth_user = user
         if self.auth_token:
             self._save_auth(self.auth_token, user)
+        self._apply_auth_pill()
+
+    @mainthread
+    def _set_credits_ui(self, credits: int):
+        updated_user = dict(self.auth_user or {})
+        updated_user["credits"] = int(credits)
+        self.auth_user = updated_user
+        if self.auth_token:
+            self._save_auth(self.auth_token, updated_user)
         self._apply_auth_pill()
 
     @mainthread
@@ -2989,9 +3044,23 @@ class Photo2DocApp(App):
             return
 
         fmt = self.selected_format
-        if fmt != "pdf" and not self.auth_token:
-            self.open_login_popup("Для Word и Excel войди через Telegram-бот.")
-            return
+        if fmt != "pdf":
+            if not self.auth_token:
+                self.open_login_popup("Для Word и Excel войди через Telegram-бот.")
+                return
+            limit = (
+                MAX_SERVER_PHOTOS_EXACT
+                if self.exact_layout_enabled
+                else MAX_SERVER_PHOTOS_SIMPLE
+            )
+            if len(self.items) > limit:
+                mode_lbl = "«Точной копии»" if self.exact_layout_enabled else "Word/Excel"
+                self.set_status(
+                    f"Для {mode_lbl} максимум {limit} фото за раз "
+                    f"(сейчас {len(self.items)}). Убери лишние фото.",
+                    error=True,
+                )
+                return
 
         # Мгновенная синхронная блокировка до запуска потока (защита от двойного списания)
         self.is_busy = True
@@ -3061,6 +3130,228 @@ class Photo2DocApp(App):
 
         threading.Thread(target=task, daemon=True).start()
 
+    def _resume_pending_job(self, pending: dict):
+        if self.is_busy or not self.auth_token:
+            return
+        job_id = str(pending.get("job_id") or "").strip()
+        if not job_id:
+            self._clear_pending_job()
+            return
+        fmt = str(pending.get("fmt") or "docx").lower()
+        pages_cnt = int(pending.get("pages") or 1)
+        tags_str = str(pending.get("tags") or "")
+        fallback_dir = str(pending.get("fallback_dir") or self.user_data_dir)
+        token = self.auth_token
+
+        self.is_busy = True
+        self._set_busy_widgets(True)
+        self.set_status("Проверяю незавершённую задачу...")
+
+        def task():
+            try:
+                self._poll_and_download_job(
+                    job_id, fmt, pages_cnt, tags_str, fallback_dir, token
+                )
+            finally:
+                self.set_busy(False)
+
+        threading.Thread(target=task, daemon=True).start()
+
+    def _poll_and_download_job(
+        self,
+        job_id: str,
+        fmt: str,
+        pages_cnt: int,
+        tags_str: str,
+        fallback_dir: str,
+        token: str,
+    ):
+        headers = {"Authorization": f"Bearer {token}"} if token else {}
+        deadline = time.monotonic() + 420.0
+        net_errors = 0
+        credits_left_val = None
+        last_msg = ""
+
+        # 1) Опрос статуса (короткие запросы, устойчивые к обрывам H+/4G)
+        time.sleep(2.0)
+        while time.monotonic() < deadline:
+            try:
+                with requests.get(
+                    api_url(f"/convert/status/{job_id}"),
+                    headers=headers,
+                    timeout=(10, 20),
+                ) as resp:
+                    if resp.status_code == 401:
+                        self._clear_pending_job()
+                        self._clear_auth_local_ui()
+                        detail = _extract_error_detail(resp)
+                        self.set_status(detail, error=True)
+                        self.open_login_popup(detail)
+                        return
+                    if resp.status_code == 404:
+                        self._clear_pending_job()
+                        self.set_status(
+                            "Задача не найдена (возможно, сервер перезапустился). "
+                            "Проверяю баланс...",
+                            error=True,
+                        )
+                        self._refresh_me_bg()
+                        return
+                    if resp.status_code >= 500:
+                        net_errors += 1
+                        if net_errors >= 25:
+                            self.set_status(
+                                "Сервер временно недоступен. Попробуй позже — "
+                                "задача сохранена и проверится при возврате.",
+                                error=True,
+                            )
+                            return
+                        time.sleep(3.5)
+                        continue
+                    if resp.status_code != 200:
+                        self._clear_pending_job()
+                        detail = _extract_error_detail(resp)
+                        self.set_status(
+                            f"Ошибка сервера ({resp.status_code}):\n{detail}",
+                            error=True,
+                        )
+                        self._refresh_me_bg()
+                        return
+
+                    data = resp.json()
+                    net_errors = 0
+                    st = str(data.get("status") or "").lower()
+                    msg = str(data.get("message") or "").strip()
+                    cr = data.get("credits_left")
+                    if isinstance(cr, int):
+                        credits_left_val = cr
+                        self._set_credits_ui(credits_left_val)
+
+                    if st == "done":
+                        break
+                    if st == "error":
+                        self._clear_pending_job()
+                        err_txt = str(data.get("error") or "Ошибка обработки.")
+                        self.set_status(err_txt, error=True)
+                        self._refresh_me_bg()
+                        return
+                    if msg and msg != last_msg:
+                        last_msg = msg
+                        self.set_status(msg)
+            except (requests.exceptions.Timeout, requests.exceptions.ConnectionError):
+                net_errors += 1
+                if net_errors == 1:
+                    self.set_status("Связь прервалась, переподключаюсь...")
+                if net_errors >= 25:
+                    self.set_status(
+                        "Нет связи с сервером. Задача сохранена — проверю её, "
+                        "когда вернёшься в приложение.",
+                        error=True,
+                    )
+                    return
+                time.sleep(3.5)
+                continue
+            except Exception as e:
+                net_errors += 1
+                if net_errors >= 10:
+                    self.set_status(f"Ошибка проверки статуса: {e}", error=True)
+                    return
+                time.sleep(3.0)
+                continue
+
+            time.sleep(3.0)
+        else:
+            self.set_status(
+                "Время ожидания истекло. Если сервер доделает файл — проверю при возврате.",
+                error=True,
+            )
+            return
+
+        # 2) Скачивание готового файла (до 4 попыток при обрыве H+)
+        self.set_status("Скачиваю готовый документ...")
+        content = None
+        last_dl_err = ""
+        for dl_attempt in range(4):
+            try:
+                with requests.get(
+                    api_url(f"/convert/result/{job_id}"),
+                    headers=headers,
+                    timeout=(12, 60),
+                ) as resp:
+                    if resp.status_code == 401:
+                        self._clear_pending_job()
+                        self._clear_auth_local_ui()
+                        detail = _extract_error_detail(resp)
+                        self.set_status(detail, error=True)
+                        self.open_login_popup(detail)
+                        return
+                    if resp.status_code in (404, 502):
+                        self._clear_pending_job()
+                        detail = _extract_error_detail(resp)
+                        self.set_status(detail, error=True)
+                        self._refresh_me_bg()
+                        return
+                    if resp.status_code != 200:
+                        last_dl_err = f"HTTP {resp.status_code}"
+                        time.sleep(2.5)
+                        continue
+
+                    credits_hdr = resp.headers.get("X-Credits-Left")
+                    if credits_hdr is not None and credits_hdr.isdigit():
+                        credits_left_val = int(credits_hdr)
+                        self._set_credits_ui(credits_left_val)
+
+                    ctype = resp.headers.get("Content-Type", "").lower()
+                    body = resp.content
+                    if body and "text/html" not in ctype:
+                        content = body
+                        break
+                    last_dl_err = "пустой ответ"
+            except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as e:
+                last_dl_err = type(e).__name__
+                if dl_attempt < 3:
+                    self.set_status(
+                        f"Обрыв при скачивании, повторяю ({dl_attempt + 2}/4)..."
+                    )
+                    time.sleep(2.5)
+                    continue
+            except Exception as e:
+                last_dl_err = str(e)[:80]
+                break
+
+        if content is None:
+            self.set_status(
+                f"Не удалось скачать готовый файл ({last_dl_err}). "
+                "Попробую ещё раз при возврате в приложение.",
+                error=True,
+            )
+            return
+
+        self._clear_pending_job()
+        out_name = f"scan_{datetime.now():%Y%m%d_%H%M%S}.{fmt}"
+        display_path, abs_path, uri_str = save_output(
+            content, out_name, fmt, fallback_dir
+        )
+        self._record_history_entry(
+            filename=out_name,
+            fmt=fmt,
+            display_path=display_path,
+            abs_path=abs_path,
+            uri_str=uri_str,
+            pages=pages_cnt,
+            tags=tags_str,
+        )
+        left_txt = (
+            f"\nОсталось кредитов: {credits_left_val}"
+            if credits_left_val is not None
+            else ""
+        )
+        self.set_status(
+            f"Готово! Сохранено:\n{display_path}{left_txt}\n"
+            "Файл также добавлен во вкладку «История».",
+            success=True,
+        )
+
     def _run_server(
         self,
         fmt: str,
@@ -3080,22 +3371,18 @@ class Photo2DocApp(App):
         tags_str = ", ".join(tags_list)
         label_tags = ", ".join([fmt.upper()] + tags_list)
 
-        self.set_status(f"Отправляю {len(files)} фото ({label_tags})...")
+        self.set_status(f"Загружаю {len(files)} фото ({label_tags})...")
 
-        if handwriting or exact_layout:
+        if handwriting:
             max_side, quality = 2000, 88
+        elif exact_layout:
+            max_side, quality = 1600, 82
         else:
             max_side, quality = 1400, 82
 
-        # Динамический таймаут: в exact-режиме сервер обрабатывает по 1 странице за раз
-        if exact_layout:
-            read_timeout = min(360, 110 + 75 * len(files))
-        else:
-            read_timeout = 130
-
         def task():
             try:
-                payload = [
+                compressed = [
                     (
                         "files",
                         (
@@ -3107,95 +3394,90 @@ class Photo2DocApp(App):
                     for idx, path in enumerate(files)
                 ]
                 headers = {"Authorization": f"Bearer {token}"} if token else {}
-                with requests.post(
-                    api_url("/convert"),
-                    headers=headers,
-                    data={
-                        "fmt": fmt,
-                        "options": json.dumps(opts, ensure_ascii=False),
-                        "handwriting": "1" if handwriting else "0",
-                        "layout_mode": "exact" if exact_layout else "simple",
-                        "request_id": request_id,
-                    },
-                    files=payload,
-                    timeout=(12, read_timeout),
-                ) as resp:
-                    if resp.status_code == 401:
-                        self._clear_auth_local_ui()
-                        detail = _extract_error_detail(resp)
-                        self.set_status(detail, error=True)
-                        self.open_login_popup(detail)
-                        return
-                    if resp.status_code == 402:
-                        detail = _extract_error_detail(resp)
-                        self.set_status(detail, error=True)
-                        self._refresh_me_bg()
-                        self.open_profile_popup(detail)
-                        return
-                    if resp.status_code == 409:
-                        detail = _extract_error_detail(resp)
-                        self.set_status(detail, error=True)
-                        self._refresh_me_bg()
-                        return
-                    if resp.status_code != 200:
-                        detail = _extract_error_detail(resp)
+                form_data = {
+                    "fmt": fmt,
+                    "options": json.dumps(opts, ensure_ascii=False),
+                    "handwriting": "1" if handwriting else "0",
+                    "layout_mode": "exact" if exact_layout else "simple",
+                    "request_id": request_id,
+                }
+
+                # До 2 попыток загрузки с одним request_id (сервер не спишет повторно)
+                start_data = None
+                for up_attempt in range(2):
+                    try:
+                        with requests.post(
+                            api_url("/convert/start"),
+                            headers=headers,
+                            data=form_data,
+                            files=compressed,
+                            timeout=(12, 75),
+                        ) as resp:
+                            if resp.status_code == 401:
+                                self._clear_auth_local_ui()
+                                detail = _extract_error_detail(resp)
+                                self.set_status(detail, error=True)
+                                self.open_login_popup(detail)
+                                return
+                            if resp.status_code == 402:
+                                detail = _extract_error_detail(resp)
+                                self.set_status(detail, error=True)
+                                self._refresh_me_bg()
+                                self.open_profile_popup(detail)
+                                return
+                            if resp.status_code == 409:
+                                detail = _extract_error_detail(resp)
+                                self.set_status(detail, error=True)
+                                self._refresh_me_bg()
+                                return
+                            if resp.status_code != 200:
+                                detail = _extract_error_detail(resp)
+                                self.set_status(
+                                    f"Ошибка сервера ({resp.status_code}):\n{detail}",
+                                    error=True,
+                                )
+                                self._refresh_me_bg()
+                                return
+                            start_data = resp.json()
+                            break
+                    except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as e:
+                        if up_attempt == 0:
+                            self.set_status("Связь моргнула при загрузке, повторяю...")
+                            time.sleep(2.0)
+                            continue
                         self.set_status(
-                            f"Ошибка сервера ({resp.status_code}):\n{detail}",
+                            f"Не удалось загрузить фото:\n{type(e).__name__}: {str(e)[:100]}",
                             error=True,
                         )
                         self._refresh_me_bg()
                         return
 
-                    credits_left_val = None
-                    credits_hdr = resp.headers.get("X-Credits-Left")
-                    if credits_hdr is not None and credits_hdr.isdigit():
-                        credits_left_val = int(credits_hdr)
-                        updated_user = dict(self.auth_user or {})
-                        updated_user["credits"] = credits_left_val
-                        self._update_user_ui(updated_user)
+                compressed.clear()
+                job_id = str((start_data or {}).get("job_id") or "").strip()
+                if not job_id:
+                    self.set_status("Сервер не вернул ID задачи.", error=True)
+                    self._refresh_me_bg()
+                    return
 
-                    ctype = resp.headers.get("Content-Type", "").lower()
-                    content = resp.content
-                    if not content or "text/html" in ctype:
-                        self.set_status("Сервер вернул некорректный ответ.", error=True)
-                        self._refresh_me_bg()
-                        return
+                cr = start_data.get("credits_left")
+                if isinstance(cr, int):
+                    self._set_credits_ui(cr)
 
-                out_name = f"scan_{datetime.now():%Y%m%d_%H%M%S}.{fmt}"
-                display_path, abs_path, uri_str = save_output(
-                    content, out_name, fmt, fallback_dir
+                self._save_pending_job(
+                    {
+                        "job_id": job_id,
+                        "fmt": fmt,
+                        "pages": len(files),
+                        "tags": tags_str,
+                        "fallback_dir": fallback_dir,
+                        "created_at": time.time(),
+                    }
                 )
-                self._record_history_entry(
-                    filename=out_name,
-                    fmt=fmt,
-                    display_path=display_path,
-                    abs_path=abs_path,
-                    uri_str=uri_str,
-                    pages=len(files),
-                    tags=tags_str,
+                self.set_status(f"Фото загружены. Обрабатываю {len(files)} стр...")
+
+                self._poll_and_download_job(
+                    job_id, fmt, len(files), tags_str, fallback_dir, token
                 )
-                left_txt = (
-                    f"\nОсталось кредитов: {credits_left_val}"
-                    if credits_left_val is not None
-                    else ""
-                )
-                self.set_status(
-                    f"Готово! Сохранено:\n{display_path}{left_txt}\n"
-                    "Файл также добавлен во вкладку «История».",
-                    success=True,
-                )
-            except requests.exceptions.Timeout:
-                self.set_status(
-                    "Таймаут: сервер не ответил вовремя. Проверяю баланс...",
-                    error=True,
-                )
-                self._refresh_me_bg()
-            except requests.exceptions.ConnectionError as e:
-                self.set_status(
-                    f"Нет связи с сервером:\n{type(e).__name__}: {str(e)[:120]}",
-                    error=True,
-                )
-                self._refresh_me_bg()
             except Exception as e:
                 self.set_status(f"Ошибка: {e}", error=True)
                 self._refresh_me_bg()
@@ -3203,7 +3485,6 @@ class Photo2DocApp(App):
                 self.set_busy(False)
 
         threading.Thread(target=task, daemon=True).start()
-
 
 if __name__ == "__main__":
     try:
