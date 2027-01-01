@@ -217,6 +217,19 @@ def _fmt_num(val: float) -> str:
     return f"{val:g}"
 
 
+def _fmt_credits(n: int) -> str:
+    val = abs(int(n))
+    if 11 <= (val % 100) <= 14:
+        word = "кредитов"
+    elif val % 10 == 1:
+        word = "кредит"
+    elif val % 10 in (2, 3, 4):
+        word = "кредита"
+    else:
+        word = "кредитов"
+    return f"{int(n)} {word}"
+
+
 def format_summary(opts: dict, fmt: str) -> str:
     margins = (
         f"{_fmt_num(opts['margin_top'])}/{_fmt_num(opts['margin_bottom'])}/"
@@ -1566,7 +1579,7 @@ class Photo2DocApp(App):
             font_size=13,
             radius=18,
             size_hint=(None, None),
-            size=(dp(100), dp(34)),
+            size=(dp(132), dp(34)),
             pos_hint={"center_y": 0.5},
         )
         self.btn_auth.bind(on_release=lambda *_: self.on_auth_pill_press())
@@ -1753,7 +1766,7 @@ class Photo2DocApp(App):
         )
         self.exact_toggle = OptionToggle(
             text="Точная копия (макет и таблицы)",
-            subtitle="Таблицы в Word, ширины, слияния, подписи • +1 кр./стр.",
+            subtitle="Таблицы в Word, ширины, слияния, подписи • +1 кредит/стр.",
             active=self.exact_layout_enabled,
             accent=ACCENT_AMBER,
             highlight_border=True,
@@ -1761,7 +1774,7 @@ class Photo2DocApp(App):
         )
         self.handwriting_toggle = OptionToggle(
             text="Рукописный текст",
-            subtitle="Фото 2000 px и разбор курсива • +1 кр./стр.",
+            subtitle="Фото 2000 px и разбор курсива • +1 кредит/стр.",
             active=self.handwriting_enabled,
             accent=FORMAT_META["docx"]["accent"],
             highlight_border=True,
@@ -1971,7 +1984,7 @@ class Photo2DocApp(App):
             self.btn_auth.set_base_color(CARD_INNER, border_color=BTN_PRIMARY)
             return
         credits = int(self.auth_user.get("credits", 0))
-        self.btn_auth.set_text(f"{credits} кр.")
+        self.btn_auth.set_text(_fmt_credits(credits))
         if credits > 0:
             self.btn_auth.set_base_color((0.09, 0.30, 0.24, 1), border_color=ACCENT_TEAL)
         else:
@@ -2161,7 +2174,7 @@ class Photo2DocApp(App):
                         self._update_user_ui(data["user"], token=data["token"])
                         self._close_active_auth_popup()
                         self.set_status(
-                            f"Вход выполнен! Баланс: {data['user']['credits']} кр.",
+                            f"Вход выполнен! Баланс: {_fmt_credits(data['user']['credits'])}.",
                             success=True,
                         )
                 except Exception as e:
@@ -2188,7 +2201,7 @@ class Photo2DocApp(App):
                 f"Ник: {n}\n"
                 f"Телефон: {ph}\n"
                 f"ID: {u.get('tg_id', '-')}\n\n"
-                f"Баланс: {cr} кр."
+                f"Баланс: {_fmt_credits(cr)}"
             )
 
         card = RoundedBox(
@@ -2213,8 +2226,8 @@ class Photo2DocApp(App):
 
         tariff_lbl = Label(
             text=(
-                "Обычный: 1 кр. • Макет: +1 кр. • Рукоп.: +1 кр.\n"
-                "Офлайн PDF: бесплатно (0 кр.)"
+                "Обычный: 1 кредит • Макет: +1 • Рукописный: +1\n"
+                "Офлайн PDF: бесплатно"
             ),
             font_size=sp(11.5),
             color=TEXT_MUTED,
@@ -2939,7 +2952,7 @@ class Photo2DocApp(App):
             if count:
                 cost = count * self._cost_per_page()
                 short = "Word" if self.selected_format == "docx" else "Excel"
-                self.btn_convert.set_text(f"Создать {short} ({cost} кр.)")
+                self.btn_convert.set_text(f"Создать {short} ({_fmt_credits(cost)})")
             else:
                 self.btn_convert.set_text(meta["button"])
 
@@ -3342,7 +3355,7 @@ class Photo2DocApp(App):
             tags=tags_str,
         )
         left_txt = (
-            f"\nОсталось кредитов: {credits_left_val}"
+            f"\nОсталось: {_fmt_credits(credits_left_val)}"
             if credits_left_val is not None
             else ""
         )
