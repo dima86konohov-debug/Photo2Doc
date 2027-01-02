@@ -24,7 +24,7 @@ jobs:
 
       - name: Prepare Icon and Presplash
         run: |
-          python -m pip install --upgrade pillow
+          python -m pip install --retries 10 --upgrade pillow
           python - << 'EOF'
           import math, os, re
           from PIL import Image, ImageDraw, ImageFilter
@@ -150,8 +150,8 @@ jobs:
             zlib1g-dev libncurses5-dev libncursesw5-dev libtinfo6 \
             cmake libffi-dev libssl-dev
           sudo apt-get clean
-          python -m pip install --upgrade pip setuptools
-          python -m pip install --upgrade buildozer cython==0.29.36
+          python -m pip install --retries 10 --upgrade pip setuptools
+          python -m pip install --retries 10 --upgrade buildozer cython==0.29.36
 
       - name: Patch Buildozer to skip RC build-tools
         run: |
@@ -180,7 +180,14 @@ jobs:
 
       - name: Ensure APK is aligned and v2/v3 signed
         run: |
-          APK_FILE=$(ls bin/*-release*.apk | head -n 1)
+          shopt -s nullglob
+          APKS=(bin/*.apk)
+          if [ ${#APKS[@]} -eq 0 ]; then
+            echo "::error::В папке bin/ нет .apk файла! Проверь android.release_artifact = apk в buildozer.spec"
+            ls -la bin/ || true
+            exit 1
+          fi
+          APK_FILE="${APKS[0]}"
           APKSIGNER=$(find ~/.buildozer/android/platform/android-sdk/build-tools -name apksigner | sort -V | tail -n 1)
           ZIPALIGN=$(find ~/.buildozer/android/platform/android-sdk/build-tools -name zipalign | sort -V | tail -n 1)
           if ! "$APKSIGNER" verify "$APK_FILE" >/dev/null 2>&1; then
