@@ -4,7 +4,12 @@ package.name = photo2doc
 package.domain = org.photo2doc
 source.dir = .
 source.include_exts = py,png,jpg,kv,atlas
+source.exclude_dirs = tests, bin, venv, .venv, .buildozer, .git, .github
 version = 0.2.0
+
+icon.filename = %(source.dir)s/icon.png
+presplash.filename = %(source.dir)s/presplash.png
+android.presplash_color = #0E1219
 
 requirements = python3,kivy,requests,pillow,urllib3,certifi,charset-normalizer,idna
 
