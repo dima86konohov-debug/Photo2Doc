@@ -1,4 +1,4 @@
-name: Build Photo2Doc APK
+name: Build Photo2Doc Release APK
 
 on:
   workflow_dispatch:
@@ -22,6 +22,98 @@ jobs:
           distribution: "temurin"
           java-version: "17"
 
+      - name: Prepare Icon and Presplash
+        run: |
+          python -m pip install --upgrade pillow
+          python - << 'EOF'
+          import math, os, re
+          from PIL import Image, ImageDraw, ImageFilter
+
+          src = next((f for f in ("icon.png", "icon.jpg", "icon.jpeg") if os.path.isfile(f)), None)
+          if not src:
+              raise SystemExit("Не найден файл icon.jpg / icon.png в корне репозитория!")
+
+          with Image.open(src) as im:
+              rgb = im.convert("RGB")
+              side = min(rgb.size)
+              left = (rgb.width - side) // 2
+              top = (rgb.height - side) // 2
+              sq = rgb.crop((left, top, left + side, top + side)).resize((512, 512), Image.LANCZOS)
+
+          px = sq.load()
+          cx = cy = 255.5
+          for y in range(512):
+              for x in range(512):
+                  dx, dy = x - cx, y - cy
+                  dist = math.hypot(dx, dy)
+                  r, g, b = px[x, y]
+                  if (dist > 258 or max(abs(dx), abs(dy)) > 248) and r > 220 and g > 220 and b > 220:
+                      length = dist or 1.0
+                      ux, uy = -dx / length, -dy / length
+                      for step in range(4, 140, 2):
+                          nx = max(0, min(511, int(round(x + ux * step))))
+                          ny = max(0, min(511, int(round(y + uy * step))))
+                          nr, ng, nb = px[nx, ny]
+                          if not (nr > 220 and ng > 220 and nb > 220):
+                              px[x, y] = (nr, ng, nb)
+                              break
+          sq.save("icon.png", format="PNG")
+
+          splash_rgb = (27, 122, 198)
+          if os.path.isfile("buildozer.spec"):
+              spec_txt = open("buildozer.spec", "r", encoding="utf-8", errors="ignore").read()
+              m = re.search(r"android\.presplash_color\s*=\s*#([0-9a-fA-F]{6})", spec_txt)
+              if m:
+                  h = m.group(1)
+                  splash_rgb = (int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16))
+
+          bg = Image.new("RGBA", (512, 512), (*splash_rgb, 255))
+          logo_size = 276
+          pos_xy = (512 - logo_size) // 2
+
+          shadow = Image.new("RGBA", (512, 512), (0, 0, 0, 0))
+          sd = ImageDraw.Draw(shadow)
+          sd.rounded_rectangle(
+              (pos_xy, pos_xy + 8, pos_xy + logo_size, pos_xy + logo_size + 8),
+              radius=56,
+              fill=(8, 24, 58, 105),
+          )
+          shadow = shadow.filter(ImageFilter.GaussianBlur(14))
+          bg = Image.alpha_composite(bg, shadow)
+
+          logo = sq.resize((logo_size, logo_size), Image.LANCZOS)
+          mask = Image.new("L", (logo_size, logo_size), 0)
+          ImageDraw.Draw(mask).rounded_rectangle(
+              (0, 0, logo_size - 1, logo_size - 1), radius=56, fill=255
+          )
+          bg.paste(logo, (pos_xy, pos_xy), mask)
+          bg.convert("RGB").save("presplash.png", format="PNG")
+          print("Prepared icon.png and presplash.png with bg:", splash_rgb)
+          EOF
+
+      - name: Decode and Verify Release Keystore
+        env:
+          KS_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 || vars.ANDROID_KEYSTORE_BASE64 }}
+          KS_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD || vars.ANDROID_KEYSTORE_PASSWORD }}
+          KS_ALIAS_A: ${{ secrets.ANDROID_KEYALIAS || vars.ANDROID_KEYALIAS }}
+          KS_ALIAS_B: ${{ secrets.KEY_ALIAS || vars.KEY_ALIAS }}
+        run: |
+          ALIAS="${KS_ALIAS_A:-$KS_ALIAS_B}"
+          if [ -z "$KS_B64" ] || [ -z "$KS_PASS" ] || [ -z "$ALIAS" ]; then
+            echo "::error::Не заданы ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD или ANDROID_KEYALIAS/KEY_ALIAS"
+            exit 1
+          fi
+          echo "$KS_B64" | tr -d '[:space:]' | base64 -d > "$RUNNER_TEMP/release.keystore"
+          if ! keytool -list -keystore "$RUNNER_TEMP/release.keystore" -storepass "$KS_PASS" -alias "$ALIAS" >/dev/null 2>&1; then
+            echo "::error::Неверный пароль keystore или alias '$ALIAS' не найден в ключе!"
+            exit 1
+          fi
+          echo "P4A_RELEASE_KEYSTORE=$RUNNER_TEMP/release.keystore" >> "$GITHUB_ENV"
+          echo "P4A_RELEASE_KEYSTORE_PASSWD=$KS_PASS" >> "$GITHUB_ENV"
+          echo "P4A_RELEASE_KEYALIAS=$ALIAS" >> "$GITHUB_ENV"
+          echo "P4A_RELEASE_KEYALIAS_PASSWD=$KS_PASS" >> "$GITHUB_ENV"
+          echo "Keystore verified OK for alias: $ALIAS"
+
       - name: Install Buildozer dependencies
         run: |
           sudo apt-get update
@@ -44,7 +136,6 @@ jobs:
           new = 'build_tools_versions.append(parse(version)) if not parse(version).is_prerelease else None'
           assert old in txt, f'Line not found in {p}'
           p.write_text(txt.replace(old, new, 1))
-          print('Patched successfully:', p)
           "
 
       - name: Cache Buildozer
@@ -57,12 +148,32 @@ jobs:
           restore-keys: |
             buildozer-v1-${{ runner.os }}-
 
-      - name: Build Debug APK
-        run: buildozer -v android debug
+      - name: Build Signed Release APK
+        run: buildozer -v android release
 
-      - name: Upload APK
+      - name: Ensure APK is aligned and v2/v3 signed
+        run: |
+          APK_FILE=$(ls bin/*-release*.apk | head -n 1)
+          APKSIGNER=$(find ~/.buildozer/android/platform/android-sdk/build-tools -name apksigner | sort -V | tail -n 1)
+          ZIPALIGN=$(find ~/.buildozer/android/platform/android-sdk/build-tools -name zipalign | sort -V | tail -n 1)
+          if ! "$APKSIGNER" verify "$APK_FILE" >/dev/null 2>&1; then
+            "$ZIPALIGN" -f -p 4 "$APK_FILE" "${APK_FILE%.apk}-aligned.apk"
+            OUT_APK="${APK_FILE%-unsigned.apk}-signed.apk"
+            "$APKSIGNER" sign \
+              --ks "$P4A_RELEASE_KEYSTORE" \
+              --ks-key-alias "$P4A_RELEASE_KEYALIAS" \
+              --ks-pass "env:P4A_RELEASE_KEYSTORE_PASSWD" \
+              --key-pass "env:P4A_RELEASE_KEYALIAS_PASSWD" \
+              --out "$OUT_APK" \
+              "${APK_FILE%.apk}-aligned.apk"
+            rm -f "$APK_FILE" "${APK_FILE%.apk}-aligned.apk"
+            APK_FILE="$OUT_APK"
+          fi
+          "$APKSIGNER" verify --print-certs "$APK_FILE"
+
+      - name: Upload Release APK
         uses: actions/upload-artifact@v4
         with:
-          name: Photo2Doc-debug-apk
+          name: Photo2Doc-release-apk
           path: bin/*.apk
           if-no-files-found: error
