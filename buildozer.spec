@@ -22,6 +22,7 @@ android.minapi = 21
 android.archs = arm64-v8a, armeabi-v7a
 android.accept_sdk_license = True
 android.allow_backup = False
+android.release_artifact = apk
 
 p4a.branch = develop
 
