@@ -98,21 +98,48 @@ jobs:
           KS_ALIAS_A: ${{ secrets.ANDROID_KEYALIAS || vars.ANDROID_KEYALIAS }}
           KS_ALIAS_B: ${{ secrets.KEY_ALIAS || vars.KEY_ALIAS }}
         run: |
-          ALIAS="${KS_ALIAS_A:-$KS_ALIAS_B}"
-          if [ -z "$KS_B64" ] || [ -z "$KS_PASS" ] || [ -z "$ALIAS" ]; then
-            echo "::error::Не заданы ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD или ANDROID_KEYALIAS/KEY_ALIAS"
+          if [ -z "$KS_B64" ] || [ -z "$KS_PASS" ]; then
+            echo "::error::Не заданы ANDROID_KEYSTORE_BASE64 или ANDROID_KEYSTORE_PASSWORD"
             exit 1
           fi
-          echo "$KS_B64" | tr -d '[:space:]' | base64 -d > "$RUNNER_TEMP/release.keystore"
-          if ! keytool -list -keystore "$RUNNER_TEMP/release.keystore" -storepass "$KS_PASS" -alias "$ALIAS" >/dev/null 2>&1; then
-            echo "::error::Неверный пароль keystore или alias '$ALIAS' не найден в ключе!"
+          if ! echo "$KS_B64" | tr -d '[:space:]' | base64 -d > "$RUNNER_TEMP/release.keystore"; then
+            echo "::error::ANDROID_KEYSTORE_BASE64 содержит некорректную Base64-строку!"
             exit 1
           fi
+          KS_SIZE=$(wc -c < "$RUNNER_TEMP/release.keystore")
+          echo "Decoded keystore size: $KS_SIZE bytes"
+          if [ "$KS_SIZE" -lt 200 ]; then
+            echo "::error::Файл keystore слишком маленький ($KS_SIZE байт) — проверь ANDROID_KEYSTORE_BASE64!"
+            exit 1
+          fi
+
+          if ! keytool -list -keystore "$RUNNER_TEMP/release.keystore" -storepass "$KS_PASS" > "$RUNNER_TEMP/ks_list.txt" 2>&1; then
+            cat "$RUNNER_TEMP/ks_list.txt"
+            echo "::error::Неверный ANDROID_KEYSTORE_PASSWORD или повреждён keystore!"
+            exit 1
+          fi
+
+          CHOSEN_ALIAS=""
+          for CAND in "$KS_ALIAS_A" "$KS_ALIAS_B"; do
+            CAND_TRIM=$(echo "$CAND" | xargs)
+            if [ -n "$CAND_TRIM" ] && keytool -list -keystore "$RUNNER_TEMP/release.keystore" -storepass "$KS_PASS" -alias "$CAND_TRIM" >/dev/null 2>&1; then
+              CHOSEN_ALIAS="$CAND_TRIM"
+              break
+            fi
+          done
+
+          if [ -z "$CHOSEN_ALIAS" ]; then
+            echo "Aliases inside keystore:"
+            grep -i "Alias name:" "$RUNNER_TEMP/ks_list.txt" || cat "$RUNNER_TEMP/ks_list.txt"
+            echo "::error::Ни ANDROID_KEYALIAS, ни KEY_ALIAS не совпали с ключом!"
+            exit 1
+          fi
+
           echo "P4A_RELEASE_KEYSTORE=$RUNNER_TEMP/release.keystore" >> "$GITHUB_ENV"
           echo "P4A_RELEASE_KEYSTORE_PASSWD=$KS_PASS" >> "$GITHUB_ENV"
-          echo "P4A_RELEASE_KEYALIAS=$ALIAS" >> "$GITHUB_ENV"
+          echo "P4A_RELEASE_KEYALIAS=$CHOSEN_ALIAS" >> "$GITHUB_ENV"
           echo "P4A_RELEASE_KEYALIAS_PASSWD=$KS_PASS" >> "$GITHUB_ENV"
-          echo "Keystore verified OK for alias: $ALIAS"
+          echo "Keystore verified OK!"
 
       - name: Install Buildozer dependencies
         run: |
