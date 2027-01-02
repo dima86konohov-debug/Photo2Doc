@@ -9,7 +9,7 @@ version = 0.2.0
 
 icon.filename = %(source.dir)s/icon.png
 presplash.filename = %(source.dir)s/presplash.png
-android.presplash_color = #0E1219
+android.presplash_color = #1B7AC6
 
 requirements = python3,kivy,requests,pillow,urllib3,certifi,charset-normalizer,idna
 
